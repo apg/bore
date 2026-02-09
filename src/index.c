@@ -283,6 +283,7 @@ void bore_index_free(bore_index_t *idx)
         free(idx->files);
     }
 
+    free(idx->df_table);
     free(idx);
 }
 
@@ -334,4 +335,80 @@ int bore_index_update_file(bore_index_t *idx, const char *path)
     entry->token_count = tokenize_file(path, &entry->tokens);
 
     return 1;  /* Updated */
+}
+
+/*
+ * Update document frequency table with unique terms from a file.
+ * terms should be an array of unique, lowercased terms.
+ */
+void bore_index_update_df(bore_index_t *idx, const char **terms, int term_count)
+{
+    if (!idx || !terms || term_count <= 0) return;
+
+    /* Allocate df_table if needed */
+    if (!idx->df_table) {
+        idx->df_table = bore_calloc(BORE_MAX_DF_ENTRIES, sizeof(bore_df_entry_t));
+        idx->df_count = 0;
+    }
+
+    /* Increment total_docs */
+    idx->total_docs++;
+
+    /* Update document frequency for each term */
+    for (int i = 0; i < term_count; i++) {
+        const char *term = terms[i];
+        if (!term || !*term) continue;
+
+        /* Search for existing entry */
+        bool found = false;
+        for (uint32_t j = 0; j < idx->df_count; j++) {
+            if (strcmp(idx->df_table[j].term, term) == 0) {
+                idx->df_table[j].doc_count++;
+                found = true;
+                break;
+            }
+        }
+
+        /* Add new entry if not found and space available */
+        if (!found && idx->df_count < BORE_MAX_DF_ENTRIES) {
+            strncpy(idx->df_table[idx->df_count].term, term, BORE_MAX_WORD - 1);
+            idx->df_table[idx->df_count].term[BORE_MAX_WORD - 1] = '\0';
+            idx->df_table[idx->df_count].doc_count = 1;
+            idx->df_count++;
+        }
+    }
+}
+
+/*
+ * Get document frequency for a term.
+ * Returns 0 if term not found in index.
+ */
+uint32_t bore_index_get_df(const bore_index_t *idx, const char *term)
+{
+    if (!idx || !idx->df_table || !term) return 0;
+
+    for (uint32_t i = 0; i < idx->df_count; i++) {
+        if (strcmp(idx->df_table[i].term, term) == 0) {
+            return idx->df_table[i].doc_count;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Get index coverage ratio.
+ * Returns total_docs / files_seen, or 0 if no files seen.
+ */
+double bore_index_coverage(const bore_index_t *idx)
+{
+    if (!idx || idx->files_seen == 0) return 0.0;
+    return (double)idx->total_docs / (double)idx->files_seen;
+}
+
+/*
+ * Increment files_seen counter.
+ */
+void bore_index_file_seen(bore_index_t *idx)
+{
+    if (idx) idx->files_seen++;
 }

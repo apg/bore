@@ -11,19 +11,31 @@
 #include <stdio.h>
 
 /* Version */
-#define BORE_VERSION "0.1.0"
+#define BORE_VERSION "0.2.0"
 
 /* Index magic and version */
 #define BORE_INDEX_MAGIC 0x424F5245  /* "BORE" */
-#define BORE_INDEX_VERSION 1
+#define BORE_INDEX_VERSION 2
 
 /* Limits */
 #define BORE_MAX_PATH 4096
 #define BORE_MAX_LINE 8192
 #define BORE_MAX_WORD 256
 #define BORE_MAX_TERMS 64
-#define BORE_MAX_SYNONYMS 32
+#define BORE_MAX_SYNONYMS 8       /* Reduced from 32 - top 8 synonyms only */
 #define BORE_MAX_TOKENS 1024
+#define BORE_MAX_DF_ENTRIES 16384 /* Max unique terms in document frequency table */
+
+/* Scoring thresholds */
+#define BORE_SCORE_EXACT     100  /* Exact original term match */
+#define BORE_SCORE_ABBREV    50   /* Abbreviation match (func->function) */
+#define BORE_SCORE_SYNONYM   20   /* Close synonym match */
+#define BORE_SCORE_DISTANT   5    /* Distant synonym */
+#define BORE_SCORE_THRESHOLD 10   /* Minimum score to display */
+
+/* TF-IDF blending thresholds */
+#define BORE_COVERAGE_LOW    0.2  /* Below this, use heuristics only */
+#define BORE_COVERAGE_HIGH   0.8  /* Above this, use TF-IDF only */
 
 /* ============================================================================
  * Configuration / Options
@@ -97,13 +109,25 @@ typedef struct {
     int token_count;
 } bore_file_entry_t;
 
-/* Index cache */
+/* Document frequency entry for TF-IDF */
+typedef struct {
+    char term[BORE_MAX_WORD];
+    uint32_t doc_count;  /* Number of documents containing this term */
+} bore_df_entry_t;
+
+/* Index cache with TF-IDF support */
 typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t file_count;
     bore_file_entry_t *files;
     char *root_path;
+
+    /* TF-IDF document frequency table */
+    bore_df_entry_t *df_table;
+    uint32_t df_count;       /* Number of entries in df_table */
+    uint32_t total_docs;     /* Total documents indexed */
+    uint32_t files_seen;     /* Total files encountered (indexed or not) */
 } bore_index_t;
 
 /* ============================================================================
@@ -188,10 +212,10 @@ bore_query_t *bore_parse_query(const char *query, const bore_opts_t *opts);
 void bore_free_query(bore_query_t *q);
 
 /* Search a single file */
-int bore_search_file(const char *path, const bore_query_t *query, const bore_opts_t *opts);
+int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *opts);
 
 /* Search directory recursively */
-int bore_search_dir(const char *path, const bore_query_t *query, const bore_opts_t *opts);
+int bore_search_dir(const char *path, bore_query_t *query, const bore_opts_t *opts);
 
 /* Main search entry point */
 int bore_search(const char *pattern, const char **paths, int path_count, const bore_opts_t *opts);
@@ -214,6 +238,31 @@ bore_file_entry_t *bore_index_get_file(bore_index_t *idx, const char *path);
 
 /* Tokenize file and update index */
 int bore_index_update_file(bore_index_t *idx, const char *path);
+
+/* Update document frequency table with terms from a file */
+void bore_index_update_df(bore_index_t *idx, const char **terms, int term_count);
+
+/* Get document frequency for a term */
+uint32_t bore_index_get_df(const bore_index_t *idx, const char *term);
+
+/* Get index coverage ratio (0.0 to 1.0) */
+double bore_index_coverage(const bore_index_t *idx);
+
+/* Increment files_seen counter */
+void bore_index_file_seen(bore_index_t *idx);
+
+/* ============================================================================
+ * tfidf.c - TF-IDF Scoring
+ * ============================================================================ */
+
+/* Calculate IDF weight for a term (0.1 to 1.0) */
+double bore_idf_weight(const bore_index_t *idx, const char *term);
+
+/* Check if term is a stopword (too common to expand) */
+bool bore_is_stopword(const char *term);
+
+/* Check if term should skip expansion (stopword or too short) */
+bool bore_should_skip_expansion(const char *term);
 
 /* ============================================================================
  * output.c - Output Formatting

@@ -29,6 +29,7 @@ SRCDIR = src
 SRCS = $(SRCDIR)/main.c \
        $(SRCDIR)/search.c \
        $(SRCDIR)/index.c \
+       $(SRCDIR)/tfidf.c \
        $(SRCDIR)/wordnet.c \
        $(SRCDIR)/addendum.c \
        $(SRCDIR)/split.c \
@@ -36,6 +37,7 @@ SRCS = $(SRCDIR)/main.c \
        $(SRCDIR)/util.c
 
 OBJS = $(SRCS:.c=.o)
+LIBS = -lm
 TARGET = bore
 
 # Test files
@@ -58,7 +60,7 @@ MANDIR = $(PREFIX)/share/man/man1
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(LDFLAGS) -o $@ $^
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 %.o: %.c $(SRCDIR)/bore.h
 	$(CC) $(CFLAGS) -c -o $@ $<
