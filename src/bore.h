@@ -15,7 +15,7 @@
 
 /* Index magic and version */
 #define BORE_INDEX_MAGIC 0x424F5245  /* "BORE" */
-#define BORE_INDEX_VERSION 2
+#define BORE_INDEX_VERSION 3
 
 /* Limits */
 #define BORE_MAX_PATH 4096
@@ -115,13 +115,25 @@ typedef struct {
     uint32_t doc_count;  /* Number of documents containing this term */
 } bore_df_entry_t;
 
+/* Hash table bucket for file lookups */
+typedef struct {
+    uint32_t hash;           /* Path hash (0 = empty slot) */
+    uint32_t file_idx;       /* Index into files array */
+} bore_file_hash_t;
+
+#define BORE_HASH_TABLE_SIZE 65536  /* Must be power of 2 */
+
 /* Index cache with TF-IDF support */
 typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t file_count;
+    uint32_t file_cap;       /* Capacity of files array */
     bore_file_entry_t *files;
     char *root_path;
+
+    /* Hash table for O(1) file lookups by path */
+    bore_file_hash_t *file_hash;
 
     /* TF-IDF document frequency table */
     bore_df_entry_t *df_table;
@@ -153,6 +165,7 @@ uint64_t bore_file_size(const char *path);
 bool bore_is_directory(const char *path);
 bool bore_is_text_file(const char *path);
 char *bore_join_path(const char *dir, const char *file);
+char *bore_find_repo_root(const char *start_path);
 
 /* Memory */
 void *bore_malloc(size_t size);

@@ -16,25 +16,35 @@
 #define INDEX_FILE "index"
 
 /*
- * Index file format:
+ * Index file format (version 3):
  *
  * Header:
- *   uint32_t magic      (BORE_INDEX_MAGIC)
- *   uint32_t version    (BORE_INDEX_VERSION)
+ *   uint32_t magic       (BORE_INDEX_MAGIC)
+ *   uint32_t version     (BORE_INDEX_VERSION)
  *   uint32_t file_count
+ *   uint32_t df_count    (TF-IDF document frequency entries)
+ *   uint32_t total_docs  (total documents indexed)
+ *   uint32_t files_seen  (total files encountered)
  *
- * For each file:
- *   uint16_t path_len
- *   char[path_len] path (relative, null-terminated)
- *   uint64_t mtime
- *   uint64_t size
- *   uint32_t hash
- *   uint32_t token_count
- *   For each token:
- *     uint16_t word_len
- *     char[word_len] word (null-terminated)
- *     uint32_t line
- *     uint32_t col
+ * TF-IDF document frequency table:
+ *   For each df entry:
+ *     uint16_t term_len
+ *     char[term_len] term (null-terminated)
+ *     uint32_t doc_count
+ *
+ * File entries:
+ *   For each file:
+ *     uint16_t path_len
+ *     char[path_len] path (relative, null-terminated)
+ *     uint64_t mtime
+ *     uint64_t size
+ *     uint32_t hash
+ *     uint32_t token_count
+ *     For each token:
+ *       uint16_t word_len
+ *       char[word_len] word (null-terminated)
+ *       uint32_t line
+ *       uint32_t col
  */
 
 static char *get_index_path(const char *root)
@@ -128,6 +138,59 @@ static int tokenize_file(const char *path, bore_token_t **tokens_out)
     return token_count;
 }
 
+/*
+ * Initialize or rebuild the hash table for file lookups.
+ */
+static void rebuild_file_hash(bore_index_t *idx)
+{
+    if (!idx) return;
+
+    /* Allocate hash table if needed */
+    if (!idx->file_hash) {
+        idx->file_hash = bore_calloc(BORE_HASH_TABLE_SIZE, sizeof(bore_file_hash_t));
+    } else {
+        /* Clear existing hash table */
+        memset(idx->file_hash, 0, BORE_HASH_TABLE_SIZE * sizeof(bore_file_hash_t));
+    }
+
+    /* Insert all files into hash table */
+    for (uint32_t i = 0; i < idx->file_count; i++) {
+        uint32_t hash = bore_hash_string(idx->files[i].path);
+        if (hash == 0) hash = 1;  /* Reserve 0 for empty slots */
+
+        uint32_t slot = hash & (BORE_HASH_TABLE_SIZE - 1);
+
+        /* Linear probing */
+        while (idx->file_hash[slot].hash != 0) {
+            slot = (slot + 1) & (BORE_HASH_TABLE_SIZE - 1);
+        }
+
+        idx->file_hash[slot].hash = hash;
+        idx->file_hash[slot].file_idx = i;
+    }
+}
+
+/*
+ * Add a single file to the hash table.
+ */
+static void hash_table_insert(bore_index_t *idx, uint32_t file_idx)
+{
+    if (!idx || !idx->file_hash) return;
+
+    uint32_t hash = bore_hash_string(idx->files[file_idx].path);
+    if (hash == 0) hash = 1;
+
+    uint32_t slot = hash & (BORE_HASH_TABLE_SIZE - 1);
+
+    /* Linear probing */
+    while (idx->file_hash[slot].hash != 0) {
+        slot = (slot + 1) & (BORE_HASH_TABLE_SIZE - 1);
+    }
+
+    idx->file_hash[slot].hash = hash;
+    idx->file_hash[slot].file_idx = file_idx;
+}
+
 bore_index_t *bore_index_load(const char *root)
 {
     bore_index_t *idx = bore_calloc(1, sizeof(bore_index_t));
@@ -142,7 +205,10 @@ bore_index_t *bore_index_load(const char *root)
         idx->magic = BORE_INDEX_MAGIC;
         idx->version = BORE_INDEX_VERSION;
         idx->file_count = 0;
+        idx->file_cap = 0;
         idx->files = NULL;
+        /* Initialize hash table for new entries */
+        idx->file_hash = bore_calloc(BORE_HASH_TABLE_SIZE, sizeof(bore_file_hash_t));
         return idx;
     }
 
@@ -158,13 +224,37 @@ bore_index_t *bore_index_load(const char *root)
         /* Wrong version - start fresh */
         idx->file_count = 0;
         idx->files = NULL;
+        idx->df_table = NULL;
+        idx->df_count = 0;
+        idx->total_docs = 0;
+        idx->files_seen = 0;
         fclose(f);
         return idx;
     }
 
+    /* Read TF-IDF header */
+    if (fread(&idx->df_count, sizeof(uint32_t), 1, f) != 1) goto error;
+    if (fread(&idx->total_docs, sizeof(uint32_t), 1, f) != 1) goto error;
+    if (fread(&idx->files_seen, sizeof(uint32_t), 1, f) != 1) goto error;
+
+    /* Read TF-IDF document frequency table */
+    if (idx->df_count > 0) {
+        idx->df_table = bore_calloc(BORE_MAX_DF_ENTRIES, sizeof(bore_df_entry_t));
+        for (uint32_t i = 0; i < idx->df_count; i++) {
+            uint16_t term_len;
+            if (fread(&term_len, sizeof(uint16_t), 1, f) != 1) goto error;
+            if (term_len >= BORE_MAX_WORD) goto error;
+            if (fread(idx->df_table[i].term, 1, term_len, f) != term_len) goto error;
+            idx->df_table[i].term[term_len] = '\0';
+            if (fread(&idx->df_table[i].doc_count, sizeof(uint32_t), 1, f) != 1) goto error;
+        }
+    }
+
     /* Read file entries */
     if (idx->file_count > 0) {
-        idx->files = bore_calloc(idx->file_count, sizeof(bore_file_entry_t));
+        /* Set capacity to loaded count (will grow if needed) */
+        idx->file_cap = idx->file_count;
+        idx->files = bore_calloc(idx->file_cap, sizeof(bore_file_entry_t));
 
         for (uint32_t i = 0; i < idx->file_count; i++) {
             bore_file_entry_t *entry = &idx->files[i];
@@ -205,6 +295,10 @@ bore_index_t *bore_index_load(const char *root)
     }
 
     fclose(f);
+
+    /* Build hash table for fast lookups */
+    rebuild_file_hash(idx);
+
     return idx;
 
 error:
@@ -235,6 +329,19 @@ int bore_index_save(bore_index_t *idx)
     fwrite(&idx->magic, sizeof(uint32_t), 1, f);
     fwrite(&idx->version, sizeof(uint32_t), 1, f);
     fwrite(&idx->file_count, sizeof(uint32_t), 1, f);
+
+    /* Write TF-IDF header */
+    fwrite(&idx->df_count, sizeof(uint32_t), 1, f);
+    fwrite(&idx->total_docs, sizeof(uint32_t), 1, f);
+    fwrite(&idx->files_seen, sizeof(uint32_t), 1, f);
+
+    /* Write TF-IDF document frequency table */
+    for (uint32_t i = 0; i < idx->df_count; i++) {
+        uint16_t term_len = (uint16_t)(strlen(idx->df_table[i].term) + 1);
+        fwrite(&term_len, sizeof(uint16_t), 1, f);
+        fwrite(idx->df_table[i].term, 1, term_len, f);
+        fwrite(&idx->df_table[i].doc_count, sizeof(uint32_t), 1, f);
+    }
 
     /* Write file entries */
     for (uint32_t i = 0; i < idx->file_count; i++) {
@@ -283,6 +390,7 @@ void bore_index_free(bore_index_t *idx)
         free(idx->files);
     }
 
+    free(idx->file_hash);
     free(idx->df_table);
     free(idx);
 }
@@ -291,6 +399,28 @@ bore_file_entry_t *bore_index_get_file(bore_index_t *idx, const char *path)
 {
     if (!idx || !path) return NULL;
 
+    /* Use hash table if available */
+    if (idx->file_hash) {
+        uint32_t hash = bore_hash_string(path);
+        if (hash == 0) hash = 1;
+
+        uint32_t slot = hash & (BORE_HASH_TABLE_SIZE - 1);
+        uint32_t start_slot = slot;
+
+        while (idx->file_hash[slot].hash != 0) {
+            if (idx->file_hash[slot].hash == hash) {
+                uint32_t file_idx = idx->file_hash[slot].file_idx;
+                if (strcmp(idx->files[file_idx].path, path) == 0) {
+                    return &idx->files[file_idx];
+                }
+            }
+            slot = (slot + 1) & (BORE_HASH_TABLE_SIZE - 1);
+            if (slot == start_slot) break;  /* Table full */
+        }
+        return NULL;
+    }
+
+    /* Fallback to linear search */
     for (uint32_t i = 0; i < idx->file_count; i++) {
         if (strcmp(idx->files[i].path, path) == 0) {
             return &idx->files[i];
@@ -321,12 +451,23 @@ int bore_index_update_file(bore_index_t *idx, const char *path)
         entry->tokens = NULL;
         entry->token_count = 0;
     } else {
+        /* Grow files array if needed */
+        if (idx->file_count >= idx->file_cap) {
+            idx->file_cap = idx->file_cap ? idx->file_cap * 2 : 256;
+            idx->files = bore_realloc(idx->files,
+                                       idx->file_cap * sizeof(bore_file_entry_t));
+        }
+
         /* Add new entry */
-        idx->files = bore_realloc(idx->files,
-                                   (idx->file_count + 1) * sizeof(bore_file_entry_t));
-        entry = &idx->files[idx->file_count++];
+        uint32_t new_idx = idx->file_count++;
+        entry = &idx->files[new_idx];
         memset(entry, 0, sizeof(bore_file_entry_t));
         strncpy(entry->path, path, BORE_MAX_PATH - 1);
+
+        /* Add to hash table */
+        if (idx->file_hash) {
+            hash_table_insert(idx, new_idx);
+        }
     }
 
     /* Update entry */

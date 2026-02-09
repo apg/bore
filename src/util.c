@@ -202,6 +202,55 @@ char *bore_join_path(const char *dir, const char *file)
     return path;
 }
 
+/*
+ * Find repository root by looking for VCS directories.
+ * Walks up from start_path looking for .git, .hg, .svn, etc.
+ * Returns allocated string with repo root, or NULL if not found.
+ */
+char *bore_find_repo_root(const char *start_path)
+{
+    static const char *vcs_dirs[] = {
+        ".git", ".hg", ".svn", ".bzr", "_darcs", ".fossil", NULL
+    };
+
+    char path[BORE_MAX_PATH];
+    strncpy(path, start_path, BORE_MAX_PATH - 1);
+    path[BORE_MAX_PATH - 1] = '\0';
+
+    /* If start_path is a file, get its directory */
+    if (!bore_is_directory(path)) {
+        char *last_slash = strrchr(path, '/');
+        if (last_slash) {
+            *last_slash = '\0';
+        } else {
+            /* No directory component, use current dir */
+            strcpy(path, ".");
+        }
+    }
+
+    /* Walk up the directory tree */
+    while (path[0]) {
+        for (const char **vcs = vcs_dirs; *vcs; vcs++) {
+            char *check = bore_join_path(path, *vcs);
+            bool found = bore_is_directory(check);
+            free(check);
+            if (found) {
+                return bore_strdup(path);
+            }
+        }
+
+        /* Move to parent directory */
+        char *last_slash = strrchr(path, '/');
+        if (!last_slash || last_slash == path) {
+            /* Reached root or no more slashes */
+            break;
+        }
+        *last_slash = '\0';
+    }
+
+    return NULL;
+}
+
 /* ============================================================================
  * Memory
  * ============================================================================ */
