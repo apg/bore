@@ -12,38 +12,6 @@
 #include <stdarg.h>
 
 /* ============================================================================
- * Hash Functions
- * ============================================================================ */
-
-/* DJB2 hash */
-uint32_t bore_hash_string(const char *str)
-{
-    uint32_t hash = 5381;
-    int c;
-
-    while ((c = (unsigned char)*str++) != 0)
-        hash = ((hash << 5) + hash) + (uint32_t)c;
-
-    return hash;
-}
-
-/* Simple file content hash */
-uint32_t bore_hash_file(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-
-    uint32_t hash = 5381;
-    int c;
-
-    while ((c = fgetc(f)) != EOF)
-        hash = ((hash << 5) + hash) + (uint32_t)c;
-
-    fclose(f);
-    return hash;
-}
-
-/* ============================================================================
  * String Utilities
  * ============================================================================ */
 
@@ -138,22 +106,6 @@ bool bore_file_exists(const char *path)
     return stat(path, &st) == 0;
 }
 
-uint64_t bore_file_mtime(const char *path)
-{
-    struct stat st;
-    if (stat(path, &st) != 0)
-        return 0;
-    return (uint64_t)st.st_mtime;
-}
-
-uint64_t bore_file_size(const char *path)
-{
-    struct stat st;
-    if (stat(path, &st) != 0)
-        return 0;
-    return (uint64_t)st.st_size;
-}
-
 bool bore_is_directory(const char *path)
 {
     struct stat st;
@@ -200,55 +152,6 @@ char *bore_join_path(const char *dir, const char *file)
     memcpy(path + dlen, file, flen + 1);
 
     return path;
-}
-
-/*
- * Find repository root by looking for VCS directories.
- * Walks up from start_path looking for .git, .hg, .svn, etc.
- * Returns allocated string with repo root, or NULL if not found.
- */
-char *bore_find_repo_root(const char *start_path)
-{
-    static const char *vcs_dirs[] = {
-        ".git", ".hg", ".svn", ".bzr", "_darcs", ".fossil", NULL
-    };
-
-    char path[BORE_MAX_PATH];
-    strncpy(path, start_path, BORE_MAX_PATH - 1);
-    path[BORE_MAX_PATH - 1] = '\0';
-
-    /* If start_path is a file, get its directory */
-    if (!bore_is_directory(path)) {
-        char *last_slash = strrchr(path, '/');
-        if (last_slash) {
-            *last_slash = '\0';
-        } else {
-            /* No directory component, use current dir */
-            strcpy(path, ".");
-        }
-    }
-
-    /* Walk up the directory tree */
-    while (path[0]) {
-        for (const char **vcs = vcs_dirs; *vcs; vcs++) {
-            char *check = bore_join_path(path, *vcs);
-            bool found = bore_is_directory(check);
-            free(check);
-            if (found) {
-                return bore_strdup(path);
-            }
-        }
-
-        /* Move to parent directory */
-        char *last_slash = strrchr(path, '/');
-        if (!last_slash || last_slash == path) {
-            /* Reached root or no more slashes */
-            break;
-        }
-        *last_slash = '\0';
-    }
-
-    return NULL;
 }
 
 /* ============================================================================

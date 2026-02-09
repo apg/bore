@@ -4,9 +4,8 @@
  * Features:
  * - Lazy expansion: only expand terms that don't find exact matches
  * - Stopword filtering: common terms don't get expanded
- * - IDF weighting: common terms get lower scores
  * - Score threshold: filter out low-quality matches
- * - Incremental index saving with SIGINT handling
+ * - Direct file scanning (no index)
  */
 
 #include "bore.h"
@@ -16,52 +15,17 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <signal.h>
-#include <time.h>
-#include <unistd.h>
-
-/* How often to save the index (every N files) */
-#define INDEX_SAVE_INTERVAL 100
-
-/* Probability of checking file freshness (1 in N) */
-#define FRESHNESS_CHECK_ODDS 20  /* 5% chance */
 
 /* Global state */
 static bore_opts_t *g_opts = NULL;
-static bore_index_t *g_index = NULL;
 static int g_total_matches = 0;
-static int g_files_since_save = 0;
 static volatile sig_atomic_t g_interrupted = 0;
-static unsigned int g_random_state = 0;
 
 /* Signal handler for graceful Ctrl-C */
 static void sigint_handler(int sig)
 {
     (void)sig;
     g_interrupted = 1;
-}
-
-/* Save index if we have one */
-static void save_index_if_needed(void)
-{
-    if (g_index && g_files_since_save > 0) {
-        bore_index_save(g_index);
-        g_files_since_save = 0;
-    }
-}
-
-/* Simple xorshift random number generator */
-static unsigned int fast_random(void)
-{
-    g_random_state ^= g_random_state << 13;
-    g_random_state ^= g_random_state >> 17;
-    g_random_state ^= g_random_state << 5;
-    return g_random_state;
-}
-
-/* Should we check this file for freshness? (probabilistic) */
-static bool should_check_freshness(void)
-{
-    return (fast_random() % FRESHNESS_CHECK_ODDS) == 0;
 }
 
 /* File extensions to search by default */
@@ -183,6 +147,7 @@ static const char *skip_dirs[] = {
     ".terraform",
     ".serverless",
     "cdk.out",          /* AWS CDK */
+    ".bore",            /* Our own index dir */
 
     NULL
 };
@@ -207,13 +172,7 @@ int bore_search_init(bore_opts_t *opts)
 {
     g_opts = opts;
     g_total_matches = 0;
-    g_index = NULL;
-    g_files_since_save = 0;
     g_interrupted = 0;
-
-    /* Seed random state from time */
-    g_random_state = (unsigned int)time(NULL) ^ (unsigned int)getpid();
-    if (g_random_state == 0) g_random_state = 1;
 
     /* Install signal handler for graceful Ctrl-C */
     g_prev_sigint_handler = signal(SIGINT, sigint_handler);
@@ -238,13 +197,6 @@ void bore_search_cleanup(void)
     if (g_opts && !g_opts->exact_match) {
         bore_addendum_cleanup();
         bore_wordnet_cleanup();
-    }
-
-    if (g_index) {
-        /* Save index for future runs */
-        bore_index_save(g_index);
-        bore_index_free(g_index);
-        g_index = NULL;
     }
 
     g_opts = NULL;
@@ -369,8 +321,6 @@ void bore_free_query(bore_query_t *q)
  * - BORE_SCORE_ABBREV (50): abbreviation match (first few synonyms from addendum)
  * - BORE_SCORE_SYNONYM (20): close synonym
  * - BORE_SCORE_DISTANT (5): distant synonym
- *
- * Score is multiplied by IDF weight (0.1 to 1.0) for each matched term.
  */
 static int line_matches(const char *line, bore_query_t *query,
                         const bore_opts_t *opts, bool *found_exact)
@@ -421,25 +371,20 @@ static int line_matches(const char *line, bore_query_t *query,
                         term_matched = true;
 
                         /* Determine score based on which term matched */
-                        double base_score;
                         if (t == 0) {
                             /* Original term - exact match */
-                            base_score = BORE_SCORE_EXACT;
+                            term_score = BORE_SCORE_EXACT;
                             exact_for_this_term = true;
                         } else if (t < 3) {
                             /* First few synonyms (likely abbreviations) */
-                            base_score = BORE_SCORE_ABBREV;
+                            term_score = BORE_SCORE_ABBREV;
                         } else if (t < 6) {
                             /* Close synonyms */
-                            base_score = BORE_SCORE_SYNONYM;
+                            term_score = BORE_SCORE_SYNONYM;
                         } else {
                             /* Distant synonyms */
-                            base_score = BORE_SCORE_DISTANT;
+                            term_score = BORE_SCORE_DISTANT;
                         }
-
-                        /* Apply IDF weight */
-                        double idf = bore_idf_weight(g_index, exp->terms[t]);
-                        term_score = base_score * idf;
                         break;
                     }
                 }
@@ -470,119 +415,6 @@ static int line_matches(const char *line, bore_query_t *query,
     }
 
     return (int)score;
-}
-
-/*
- * Search using cached tokens (fast path).
- * Returns array of line scores, or NULL if cache miss.
- * Caller must free returned array.
- */
-static int *search_using_tokens(bore_file_entry_t *entry, bore_query_t *query,
-                                 const bore_opts_t *opts, int *max_line_out,
-                                 bool *any_exact_out)
-{
-    if (!entry || !entry->tokens || entry->token_count == 0) {
-        return NULL;
-    }
-
-    /* Find max line number in tokens */
-    int max_line = 0;
-    for (int i = 0; i < entry->token_count; i++) {
-        if (entry->tokens[i].line > max_line) {
-            max_line = entry->tokens[i].line;
-        }
-    }
-
-    if (max_line == 0) return NULL;
-
-    /* Allocate per-line score tracking */
-    int *line_scores = bore_calloc((size_t)(max_line + 1), sizeof(int));
-    bool *line_exact = bore_calloc((size_t)(max_line + 1), sizeof(bool));
-    int *terms_matched = bore_calloc((size_t)(max_line + 1), sizeof(int));
-
-    /* For multi-term queries, track which terms matched on each line */
-    bool **term_found_on_line = NULL;
-    if (query->term_count > 1) {
-        term_found_on_line = bore_calloc((size_t)(max_line + 1), sizeof(bool *));
-        for (int i = 0; i <= max_line; i++) {
-            term_found_on_line[i] = bore_calloc((size_t)query->term_count, sizeof(bool));
-        }
-    }
-
-    *any_exact_out = false;
-
-    /* Scan tokens */
-    for (int i = 0; i < entry->token_count; i++) {
-        const bore_token_t *tok = &entry->tokens[i];
-        int line = tok->line;
-        if (line <= 0 || line > max_line) continue;
-
-        /* Check each query term */
-        for (int q = 0; q < query->term_count; q++) {
-            const bore_expansion_t *exp = &query->expansions[q];
-
-            for (int t = 0; t < exp->count; t++) {
-                bool match;
-                if (opts->ignore_case) {
-                    match = bore_str_eq_nocase(tok->word, exp->terms[t]);
-                } else {
-                    match = (strcmp(tok->word, exp->terms[t]) == 0);
-                }
-
-                if (match) {
-                    /* Track that this term was found on this line */
-                    if (term_found_on_line && !term_found_on_line[line][q]) {
-                        term_found_on_line[line][q] = true;
-                        terms_matched[line]++;
-                    } else if (!term_found_on_line) {
-                        terms_matched[line] = 1;
-                    }
-
-                    /* Calculate score */
-                    double base_score;
-                    if (t == 0) {
-                        base_score = BORE_SCORE_EXACT;
-                        line_exact[line] = true;
-                        *any_exact_out = true;
-                    } else if (t < 3) {
-                        base_score = BORE_SCORE_ABBREV;
-                    } else if (t < 6) {
-                        base_score = BORE_SCORE_SYNONYM;
-                    } else {
-                        base_score = BORE_SCORE_DISTANT;
-                    }
-
-                    double idf = bore_idf_weight(g_index, exp->terms[t]);
-                    int score = (int)(base_score * idf);
-
-                    if (score > line_scores[line]) {
-                        line_scores[line] = score;
-                    }
-                    break;  /* Found match for this term, move to next */
-                }
-            }
-        }
-    }
-
-    /* For multi-term queries, zero out lines that don't have all terms */
-    if (query->term_count > 1) {
-        for (int i = 0; i <= max_line; i++) {
-            if (terms_matched[i] < query->term_count) {
-                line_scores[i] = 0;
-            }
-        }
-        /* Free term tracking */
-        for (int i = 0; i <= max_line; i++) {
-            free(term_found_on_line[i]);
-        }
-        free(term_found_on_line);
-    }
-
-    free(line_exact);
-    free(terms_matched);
-
-    *max_line_out = max_line;
-    return line_scores;
 }
 
 /*
@@ -626,111 +458,60 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
         return 0;
     }
 
-    /* Track files seen for coverage calculation */
-    if (g_index) {
-        bore_index_file_seen(g_index);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        if (!opts->quiet) {
+            bore_warn("cannot open '%s'", path);
+        }
+        return 0;
     }
 
-    /* Try to use cached tokens (fast path) */
-    bore_file_entry_t *entry = NULL;
-    bool cache_valid = false;
-
-    if (g_index) {
-        /* Update index (checks mtime, only re-tokenizes if needed) */
-        int update_result = bore_index_update_file(g_index, path);
-        if (update_result < 0) {
-            /* File doesn't exist or can't be read */
-            return 0;
-        }
-
-        entry = bore_index_get_file(g_index, path);
-        cache_valid = (entry && entry->tokens && entry->token_count > 0);
-
-        /* Periodic save */
-        g_files_since_save++;
-        if (g_files_since_save >= INDEX_SAVE_INTERVAL) {
-            save_index_if_needed();
-        }
-    }
-
-    int *line_scores = NULL;
+    /* Read file and search line by line */
+    int line_cap = 256;
+    int *line_scores = bore_calloc((size_t)line_cap, sizeof(int));
     int max_line = 0;
     bool any_exact_match = false;
 
-    if (cache_valid) {
-        /* Fast path: search using cached tokens */
-        line_scores = search_using_tokens(entry, query, opts, &max_line, &any_exact_match);
+    char linebuf[BORE_MAX_LINE];
+    while (fgets(linebuf, sizeof(linebuf), f)) {
+        max_line++;
+        if (max_line >= line_cap) {
+            line_cap *= 2;
+            line_scores = bore_realloc(line_scores, (size_t)line_cap * sizeof(int));
+            memset(line_scores + max_line, 0, (size_t)(line_cap - max_line) * sizeof(int));
+        }
 
-        /* Lazy expansion if no exact matches */
-        if (line_scores && !any_exact_match && !opts->exact_match) {
-            for (int i = 0; i < query->term_count; i++) {
-                bore_expansion_t *exp = &query->expansions[i];
-                if (exp->count > 0) {
-                    expand_term(exp, exp->terms[0], opts);
-                }
-            }
-            /* Re-search with expanded terms */
-            free(line_scores);
-            line_scores = search_using_tokens(entry, query, opts, &max_line, &any_exact_match);
+        size_t len = strlen(linebuf);
+        if (len > 0 && linebuf[len-1] == '\n') linebuf[len-1] = '\0';
+
+        bool found_exact;
+        line_scores[max_line] = line_matches(linebuf, query, opts, &found_exact);
+        if (line_scores[max_line] > 0 && found_exact) {
+            any_exact_match = true;
         }
     }
+    fclose(f);
 
-    /* If no cache or cache search failed, fall back to reading file */
-    if (!line_scores) {
-        FILE *f = fopen(path, "r");
-        if (!f) {
-            if (!opts->quiet) {
-                bore_warn("cannot open '%s'", path);
-            }
-            return 0;
-        }
-
-        /* Read file and search line by line */
-        int line_cap = 256;
-        line_scores = bore_calloc((size_t)line_cap, sizeof(int));
-        max_line = 0;
-
-        char linebuf[BORE_MAX_LINE];
-        while (fgets(linebuf, sizeof(linebuf), f)) {
-            max_line++;
-            if (max_line >= line_cap) {
-                line_cap *= 2;
-                line_scores = bore_realloc(line_scores, (size_t)line_cap * sizeof(int));
-                memset(line_scores + max_line, 0, (size_t)(line_cap - max_line) * sizeof(int));
-            }
-
-            size_t len = strlen(linebuf);
-            if (len > 0 && linebuf[len-1] == '\n') linebuf[len-1] = '\0';
-
-            bool found_exact;
-            line_scores[max_line] = line_matches(linebuf, query, opts, &found_exact);
-            if (line_scores[max_line] > 0 && found_exact) {
-                any_exact_match = true;
+    /* Lazy expansion if no exact matches */
+    if (!any_exact_match && !opts->exact_match) {
+        for (int i = 0; i < query->term_count; i++) {
+            bore_expansion_t *exp = &query->expansions[i];
+            if (exp->count > 0) {
+                expand_term(exp, exp->terms[0], opts);
             }
         }
-        fclose(f);
-
-        /* Lazy expansion */
-        if (!any_exact_match && !opts->exact_match) {
-            for (int i = 0; i < query->term_count; i++) {
-                bore_expansion_t *exp = &query->expansions[i];
-                if (exp->count > 0) {
-                    expand_term(exp, exp->terms[0], opts);
+        /* Re-read and re-score */
+        f = fopen(path, "r");
+        if (f) {
+            int line_num = 0;
+            while (fgets(linebuf, sizeof(linebuf), f)) {
+                line_num++;
+                if (line_num <= max_line) {
+                    bool found_exact;
+                    line_scores[line_num] = line_matches(linebuf, query, opts, &found_exact);
                 }
             }
-            /* Re-read and re-score - this is the slow fallback path */
-            f = fopen(path, "r");
-            if (f) {
-                int line_num = 0;
-                while (fgets(linebuf, sizeof(linebuf), f)) {
-                    line_num++;
-                    if (line_num <= max_line) {
-                        bool found_exact;
-                        line_scores[line_num] = line_matches(linebuf, query, opts, &found_exact);
-                    }
-                }
-                fclose(f);
-            }
+            fclose(f);
         }
     }
 
@@ -812,7 +593,6 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
 
 /*
  * Search directory recursively.
- * In Phase 2, only processes files NOT already in the index.
  */
 int bore_search_dir(const char *path, bore_query_t *query, const bore_opts_t *opts)
 {
@@ -846,10 +626,7 @@ int bore_search_dir(const char *path, bore_query_t *query, const bore_opts_t *op
                 total += bore_search_dir(fullpath, query, opts);
             }
         } else if (is_searchable_file(fullpath)) {
-            /* Skip files already in index (searched in Phase 1) */
-            if (!g_index || !bore_index_get_file(g_index, fullpath)) {
-                total += bore_search_file(fullpath, query, opts);
-            }
+            total += bore_search_file(fullpath, query, opts);
         }
 
         free(fullpath);
@@ -857,142 +634,6 @@ int bore_search_dir(const char *path, bore_query_t *query, const bore_opts_t *op
 
     closedir(dir);
     return total;
-}
-
-/*
- * Search an indexed file entry using cached tokens.
- * Returns number of matches found.
- */
-static int search_indexed_entry(bore_file_entry_t *entry, bore_query_t *query,
-                                 const bore_opts_t *opts)
-{
-    if (!entry || !entry->tokens || entry->token_count == 0) {
-        return 0;
-    }
-
-    /* Probabilistic freshness check */
-    if (should_check_freshness()) {
-        uint64_t mtime = bore_file_mtime(entry->path);
-        uint64_t size = bore_file_size(entry->path);
-        if (mtime != entry->mtime || size != entry->size) {
-            /* File changed - re-index it */
-            free(entry->tokens);
-            entry->tokens = NULL;
-            entry->token_count = 0;
-            /* Will be re-indexed on next full scan */
-            return 0;
-        }
-    }
-
-    int max_line = 0;
-    bool any_exact_match = false;
-    int *line_scores = search_using_tokens(entry, query, opts, &max_line, &any_exact_match);
-
-    if (!line_scores) {
-        return 0;
-    }
-
-    /* Lazy expansion if no exact matches */
-    if (!any_exact_match && !opts->exact_match) {
-        for (int i = 0; i < query->term_count; i++) {
-            bore_expansion_t *exp = &query->expansions[i];
-            if (exp->count > 0) {
-                expand_term(exp, exp->terms[0], opts);
-            }
-        }
-        free(line_scores);
-        line_scores = search_using_tokens(entry, query, opts, &max_line, &any_exact_match);
-        if (!line_scores) {
-            return 0;
-        }
-    }
-
-    /* Handle invert match */
-    if (opts->invert_match) {
-        for (int i = 1; i <= max_line; i++) {
-            line_scores[i] = line_scores[i] ? 0 : 1;
-        }
-    }
-
-    /* Apply score threshold and count matches */
-    int match_count = 0;
-    for (int i = 1; i <= max_line; i++) {
-        if (line_scores[i] >= BORE_SCORE_THRESHOLD) {
-            match_count++;
-        } else {
-            line_scores[i] = 0;
-        }
-    }
-
-    if (match_count == 0) {
-        free(line_scores);
-        return 0;
-    }
-
-    g_total_matches += match_count;
-
-    /* Output based on options */
-    if (opts->quiet) {
-        /* No output */
-    } else if (opts->files_only) {
-        bore_print_filename(entry->path);
-    } else if (opts->count_only) {
-        bore_print_count(entry->path, match_count, opts);
-    } else {
-        /* Need to read file content for output */
-        char **lines = read_lines_for_output(entry->path, max_line);
-        if (lines) {
-            bool need_separator = false;
-            int last_printed = -100;
-
-            for (int i = 1; i <= max_line; i++) {
-                if (line_scores[i] > 0) {
-                    int start = i - opts->before_context;
-                    int end = i + opts->after_context;
-                    if (start < 1) start = 1;
-                    if (end > max_line) end = max_line;
-
-                    if (need_separator && start > last_printed + 1) {
-                        bore_print_separator();
-                    }
-                    need_separator = (opts->before_context > 0 || opts->after_context > 0);
-
-                    for (int j = start; j <= end; j++) {
-                        if (j > last_printed && lines[j]) {
-                            bool is_match = (line_scores[j] > 0);
-                            bore_print_match(entry->path, j, lines[j], opts, !is_match);
-                            last_printed = j;
-                        }
-                    }
-                }
-            }
-
-            for (int i = 1; i <= max_line; i++) {
-                free(lines[i]);
-            }
-            free(lines);
-        }
-    }
-
-    free(line_scores);
-    return match_count;
-}
-
-/*
- * Check if path is under any of the search paths.
- */
-static bool path_is_under(const char *path, const char **search_paths, int path_count)
-{
-    for (int i = 0; i < path_count; i++) {
-        size_t len = strlen(search_paths[i]);
-        if (strncmp(path, search_paths[i], len) == 0) {
-            /* Check it's a proper prefix (followed by / or end) */
-            if (path[len] == '\0' || path[len] == '/') {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 /*
@@ -1007,58 +648,20 @@ int bore_search(const char *pattern, const char **paths, int path_count, const b
         return BORE_EXIT_ERROR;
     }
 
-    /* Initialize index for TF-IDF at repo root (or first search path) */
-    if (path_count > 0) {
-        char *repo_root = bore_find_repo_root(paths[0]);
-        if (repo_root) {
-            g_index = bore_index_load(repo_root);
-            free(repo_root);
-        } else if (bore_is_directory(paths[0])) {
-            g_index = bore_index_load(paths[0]);
-        }
-    }
-
     int total_matches = 0;
 
-    /*
-     * Phase 1: Search through cached index entries (fast - no filesystem traversal)
-     * This finds matches in files we've seen before.
-     */
-    if (g_index && g_index->file_count > 0) {
-        for (uint32_t i = 0; i < g_index->file_count && !g_interrupted; i++) {
-            bore_file_entry_t *entry = &g_index->files[i];
-
-            /* Only search files under requested paths */
-            if (path_is_under(entry->path, paths, path_count)) {
-                total_matches += search_indexed_entry(entry, query, opts);
-            }
-        }
-    }
-
-    /*
-     * Phase 2: Walk directories looking for new files (files not in index).
-     * This is slower but catches newly added files.
-     */
     for (int i = 0; i < path_count && !g_interrupted; i++) {
         const char *path = paths[i];
 
         if (bore_is_directory(path)) {
             total_matches += bore_search_dir(path, query, opts);
         } else if (bore_file_exists(path)) {
-            /* Single file - check if already searched in Phase 1 */
-            if (!g_index || !bore_index_get_file(g_index, path)) {
-                total_matches += bore_search_file(path, query, opts);
-            }
+            total_matches += bore_search_file(path, query, opts);
         } else {
             if (!opts->quiet) {
                 bore_warn("'%s' does not exist", path);
             }
         }
-    }
-
-    /* Save index on interrupt (cleanup will also save, but be explicit) */
-    if (g_interrupted) {
-        save_index_if_needed();
     }
 
     bore_free_query(query);

@@ -11,20 +11,15 @@
 #include <stdio.h>
 
 /* Version */
-#define BORE_VERSION "0.2.0"
-
-/* Index magic and version */
-#define BORE_INDEX_MAGIC 0x424F5245  /* "BORE" */
-#define BORE_INDEX_VERSION 3
+#define BORE_VERSION "0.3.0"
 
 /* Limits */
 #define BORE_MAX_PATH 4096
 #define BORE_MAX_LINE 8192
 #define BORE_MAX_WORD 256
 #define BORE_MAX_TERMS 64
-#define BORE_MAX_SYNONYMS 8       /* Reduced from 32 - top 8 synonyms only */
+#define BORE_MAX_SYNONYMS 8       /* Top 8 synonyms only */
 #define BORE_MAX_TOKENS 1024
-#define BORE_MAX_DF_ENTRIES 16384 /* Max unique terms in document frequency table */
 
 /* Scoring thresholds */
 #define BORE_SCORE_EXACT     100  /* Exact original term match */
@@ -32,10 +27,6 @@
 #define BORE_SCORE_SYNONYM   20   /* Close synonym match */
 #define BORE_SCORE_DISTANT   5    /* Distant synonym */
 #define BORE_SCORE_THRESHOLD 10   /* Minimum score to display */
-
-/* TF-IDF blending thresholds */
-#define BORE_COVERAGE_LOW    0.2  /* Below this, use heuristics only */
-#define BORE_COVERAGE_HIGH   0.8  /* Above this, use TF-IDF only */
 
 /* ============================================================================
  * Configuration / Options
@@ -57,7 +48,7 @@ typedef struct {
     /* Search options */
     bool exact_match;       /* -e: disable semantic expansion */
     bool recursive;         /* -r: recursive search */
-    bool force_index;       /* --index: force reindex */
+    bool force_index;       /* --index: force reindex (unused) */
     bool ignore_case;       /* -i: case insensitive */
     bool invert_match;      /* -v: invert match */
 
@@ -68,13 +59,6 @@ typedef struct {
 /* ============================================================================
  * Data Structures
  * ============================================================================ */
-
-/* Token from source code */
-typedef struct {
-    char word[BORE_MAX_WORD];
-    int line;
-    int col;
-} bore_token_t;
 
 /* Expanded search term */
 typedef struct {
@@ -90,65 +74,9 @@ typedef struct {
     int term_count;
 } bore_query_t;
 
-/* Match result */
-typedef struct {
-    char *filename;
-    int line_num;
-    int col;
-    char *line_content;
-    int score;  /* higher = better match (exact > synonym > partial) */
-} bore_match_t;
-
-/* File index entry */
-typedef struct {
-    char path[BORE_MAX_PATH];
-    uint64_t mtime;
-    uint64_t size;
-    uint32_t hash;
-    bore_token_t *tokens;
-    int token_count;
-} bore_file_entry_t;
-
-/* Document frequency entry for TF-IDF */
-typedef struct {
-    char term[BORE_MAX_WORD];
-    uint32_t doc_count;  /* Number of documents containing this term */
-} bore_df_entry_t;
-
-/* Hash table bucket for file lookups */
-typedef struct {
-    uint32_t hash;           /* Path hash (0 = empty slot) */
-    uint32_t file_idx;       /* Index into files array */
-} bore_file_hash_t;
-
-#define BORE_HASH_TABLE_SIZE 65536  /* Must be power of 2 */
-
-/* Index cache with TF-IDF support */
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t file_count;
-    uint32_t file_cap;       /* Capacity of files array */
-    bore_file_entry_t *files;
-    char *root_path;
-
-    /* Hash table for O(1) file lookups by path */
-    bore_file_hash_t *file_hash;
-
-    /* TF-IDF document frequency table */
-    bore_df_entry_t *df_table;
-    uint32_t df_count;       /* Number of entries in df_table */
-    uint32_t total_docs;     /* Total documents indexed */
-    uint32_t files_seen;     /* Total files encountered (indexed or not) */
-} bore_index_t;
-
 /* ============================================================================
  * util.c - Utilities
  * ============================================================================ */
-
-/* Hash functions */
-uint32_t bore_hash_string(const char *str);
-uint32_t bore_hash_file(const char *path);
 
 /* String utilities */
 char *bore_strdup(const char *s);
@@ -160,12 +88,9 @@ bool bore_str_eq_nocase(const char *a, const char *b);
 char *bore_read_file(const char *path, size_t *len);
 char *bore_read_line(FILE *f, char *buf, size_t bufsize);
 bool bore_file_exists(const char *path);
-uint64_t bore_file_mtime(const char *path);
-uint64_t bore_file_size(const char *path);
 bool bore_is_directory(const char *path);
 bool bore_is_text_file(const char *path);
 char *bore_join_path(const char *dir, const char *file);
-char *bore_find_repo_root(const char *start_path);
 
 /* Memory */
 void *bore_malloc(size_t size);
@@ -232,47 +157,6 @@ int bore_search_dir(const char *path, bore_query_t *query, const bore_opts_t *op
 
 /* Main search entry point */
 int bore_search(const char *pattern, const char **paths, int path_count, const bore_opts_t *opts);
-
-/* ============================================================================
- * index.c - Index Cache
- * ============================================================================ */
-
-/* Load or create index for directory */
-bore_index_t *bore_index_load(const char *root);
-
-/* Save index */
-int bore_index_save(bore_index_t *idx);
-
-/* Free index */
-void bore_index_free(bore_index_t *idx);
-
-/* Get/update file entry in index */
-bore_file_entry_t *bore_index_get_file(bore_index_t *idx, const char *path);
-
-/* Tokenize file and update index */
-int bore_index_update_file(bore_index_t *idx, const char *path);
-
-/* Update document frequency table with terms from a file */
-void bore_index_update_df(bore_index_t *idx, const char **terms, int term_count);
-
-/* Get document frequency for a term */
-uint32_t bore_index_get_df(const bore_index_t *idx, const char *term);
-
-/* Get index coverage ratio (0.0 to 1.0) */
-double bore_index_coverage(const bore_index_t *idx);
-
-/* Increment files_seen counter */
-void bore_index_file_seen(bore_index_t *idx);
-
-/* ============================================================================
- * tfidf.c - TF-IDF Scoring
- * ============================================================================ */
-
-/* Calculate IDF weight for a term (0.1 to 1.0) */
-double bore_idf_weight(const bore_index_t *idx, const char *term);
-
-/* Check if term is a stopword (too common to expand) */
-bool bore_is_stopword(const char *term);
 
 /* Check if term should skip expansion (stopword or too short) */
 bool bore_should_skip_expansion(const char *term);

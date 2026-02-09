@@ -28,7 +28,6 @@ endif
 SRCDIR = src
 SRCS = $(SRCDIR)/main.c \
        $(SRCDIR)/search.c \
-       $(SRCDIR)/index.c \
        $(SRCDIR)/tfidf.c \
        $(SRCDIR)/wordnet.c \
        $(SRCDIR)/addendum.c \
@@ -37,7 +36,7 @@ SRCS = $(SRCDIR)/main.c \
        $(SRCDIR)/util.c
 
 OBJS = $(SRCS:.c=.o)
-LIBS = -lm
+LIBS =
 TARGET = bore
 
 # Test files
