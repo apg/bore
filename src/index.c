@@ -1,0 +1,337 @@
+/*
+ * index.c - Index creation and caching for bore
+ *
+ * Maintains a .bore/index file in the search root that caches
+ * tokenized file contents for faster repeated searches.
+ */
+
+#include "bore.h"
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <errno.h>
+
+#define INDEX_DIR ".bore"
+#define INDEX_FILE "index"
+
+/*
+ * Index file format:
+ *
+ * Header:
+ *   uint32_t magic      (BORE_INDEX_MAGIC)
+ *   uint32_t version    (BORE_INDEX_VERSION)
+ *   uint32_t file_count
+ *
+ * For each file:
+ *   uint16_t path_len
+ *   char[path_len] path (relative, null-terminated)
+ *   uint64_t mtime
+ *   uint64_t size
+ *   uint32_t hash
+ *   uint32_t token_count
+ *   For each token:
+ *     uint16_t word_len
+ *     char[word_len] word (null-terminated)
+ *     uint32_t line
+ *     uint32_t col
+ */
+
+static char *get_index_path(const char *root)
+{
+    char *dir = bore_join_path(root, INDEX_DIR);
+    char *path = bore_join_path(dir, INDEX_FILE);
+    free(dir);
+    return path;
+}
+
+static bool ensure_index_dir(const char *root)
+{
+    char *dir = bore_join_path(root, INDEX_DIR);
+    if (!bore_is_directory(dir)) {
+        if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+            free(dir);
+            return false;
+        }
+    }
+    free(dir);
+    return true;
+}
+
+/*
+ * Tokenize file contents into words.
+ */
+static int tokenize_file(const char *path, bore_token_t **tokens_out)
+{
+    char *content = bore_read_file(path, NULL);
+    if (!content) {
+        *tokens_out = NULL;
+        return 0;
+    }
+
+    bore_token_t *tokens = NULL;
+    int token_count = 0;
+    int token_cap = 0;
+
+    int line = 1;
+    int col = 1;
+    char *p = content;
+
+    while (*p) {
+        /* Skip whitespace and track position */
+        while (*p && !isalnum((unsigned char)*p) && *p != '_') {
+            if (*p == '\n') {
+                line++;
+                col = 1;
+            } else {
+                col++;
+            }
+            p++;
+        }
+        if (!*p) break;
+
+        /* Extract identifier/word */
+        const char *start = p;
+        int start_col = col;
+        while (*p && (isalnum((unsigned char)*p) || *p == '_')) {
+            col++;
+            p++;
+        }
+
+        size_t len = (size_t)(p - start);
+        if (len > 0 && len < BORE_MAX_WORD) {
+            /* Split the identifier and add each part */
+            char *ident = bore_strndup(start, len);
+            char *parts[BORE_MAX_TERMS];
+            int part_count = bore_split_identifier(ident, parts, BORE_MAX_TERMS);
+
+            for (int i = 0; i < part_count; i++) {
+                if (token_count >= token_cap) {
+                    token_cap = token_cap ? token_cap * 2 : 256;
+                    tokens = bore_realloc(tokens, (size_t)token_cap * sizeof(bore_token_t));
+                }
+
+                bore_token_t *tok = &tokens[token_count++];
+                strncpy(tok->word, parts[i], BORE_MAX_WORD - 1);
+                tok->word[BORE_MAX_WORD - 1] = '\0';
+                tok->line = line;
+                tok->col = start_col;
+
+                free(parts[i]);
+            }
+            free(ident);
+        }
+    }
+
+    free(content);
+    *tokens_out = tokens;
+    return token_count;
+}
+
+bore_index_t *bore_index_load(const char *root)
+{
+    bore_index_t *idx = bore_calloc(1, sizeof(bore_index_t));
+    idx->root_path = bore_strdup(root);
+
+    char *index_path = get_index_path(root);
+    FILE *f = fopen(index_path, "rb");
+    free(index_path);
+
+    if (!f) {
+        /* No existing index - start fresh */
+        idx->magic = BORE_INDEX_MAGIC;
+        idx->version = BORE_INDEX_VERSION;
+        idx->file_count = 0;
+        idx->files = NULL;
+        return idx;
+    }
+
+    /* Read header */
+    if (fread(&idx->magic, sizeof(uint32_t), 1, f) != 1 ||
+        fread(&idx->version, sizeof(uint32_t), 1, f) != 1 ||
+        fread(&idx->file_count, sizeof(uint32_t), 1, f) != 1) {
+        goto error;
+    }
+
+    /* Validate header */
+    if (idx->magic != BORE_INDEX_MAGIC || idx->version != BORE_INDEX_VERSION) {
+        /* Wrong version - start fresh */
+        idx->file_count = 0;
+        idx->files = NULL;
+        fclose(f);
+        return idx;
+    }
+
+    /* Read file entries */
+    if (idx->file_count > 0) {
+        idx->files = bore_calloc(idx->file_count, sizeof(bore_file_entry_t));
+
+        for (uint32_t i = 0; i < idx->file_count; i++) {
+            bore_file_entry_t *entry = &idx->files[i];
+
+            /* Read path */
+            uint16_t path_len;
+            if (fread(&path_len, sizeof(uint16_t), 1, f) != 1) goto error;
+            if (path_len >= BORE_MAX_PATH) goto error;
+            if (fread(entry->path, 1, path_len, f) != path_len) goto error;
+            entry->path[path_len] = '\0';
+
+            /* Read metadata */
+            if (fread(&entry->mtime, sizeof(uint64_t), 1, f) != 1) goto error;
+            if (fread(&entry->size, sizeof(uint64_t), 1, f) != 1) goto error;
+            if (fread(&entry->hash, sizeof(uint32_t), 1, f) != 1) goto error;
+            if (fread(&entry->token_count, sizeof(int), 1, f) != 1) goto error;
+
+            /* Read tokens */
+            if (entry->token_count > 0) {
+                entry->tokens = bore_malloc((size_t)entry->token_count * sizeof(bore_token_t));
+                for (int t = 0; t < entry->token_count; t++) {
+                    bore_token_t *tok = &entry->tokens[t];
+
+                    uint16_t word_len;
+                    if (fread(&word_len, sizeof(uint16_t), 1, f) != 1) goto error;
+                    if (word_len >= BORE_MAX_WORD) goto error;
+                    if (fread(tok->word, 1, word_len, f) != word_len) goto error;
+                    tok->word[word_len] = '\0';
+
+                    uint32_t ln, cl;
+                    if (fread(&ln, sizeof(uint32_t), 1, f) != 1) goto error;
+                    if (fread(&cl, sizeof(uint32_t), 1, f) != 1) goto error;
+                    tok->line = (int)ln;
+                    tok->col = (int)cl;
+                }
+            }
+        }
+    }
+
+    fclose(f);
+    return idx;
+
+error:
+    fclose(f);
+    bore_index_free(idx);
+    return bore_index_load(root);  /* Start fresh on error */
+}
+
+int bore_index_save(bore_index_t *idx)
+{
+    if (!idx || !idx->root_path) return -1;
+
+    if (!ensure_index_dir(idx->root_path)) {
+        bore_warn("cannot create index directory");
+        return -1;
+    }
+
+    char *index_path = get_index_path(idx->root_path);
+    FILE *f = fopen(index_path, "wb");
+    free(index_path);
+
+    if (!f) {
+        bore_warn("cannot write index file");
+        return -1;
+    }
+
+    /* Write header */
+    fwrite(&idx->magic, sizeof(uint32_t), 1, f);
+    fwrite(&idx->version, sizeof(uint32_t), 1, f);
+    fwrite(&idx->file_count, sizeof(uint32_t), 1, f);
+
+    /* Write file entries */
+    for (uint32_t i = 0; i < idx->file_count; i++) {
+        bore_file_entry_t *entry = &idx->files[i];
+
+        /* Write path */
+        uint16_t path_len = (uint16_t)(strlen(entry->path) + 1);
+        fwrite(&path_len, sizeof(uint16_t), 1, f);
+        fwrite(entry->path, 1, path_len, f);
+
+        /* Write metadata */
+        fwrite(&entry->mtime, sizeof(uint64_t), 1, f);
+        fwrite(&entry->size, sizeof(uint64_t), 1, f);
+        fwrite(&entry->hash, sizeof(uint32_t), 1, f);
+        fwrite(&entry->token_count, sizeof(int), 1, f);
+
+        /* Write tokens */
+        for (int t = 0; t < entry->token_count; t++) {
+            const bore_token_t *tok = &entry->tokens[t];
+
+            uint16_t word_len = (uint16_t)(strlen(tok->word) + 1);
+            fwrite(&word_len, sizeof(uint16_t), 1, f);
+            fwrite(tok->word, 1, word_len, f);
+
+            uint32_t ln = (uint32_t)tok->line;
+            uint32_t cl = (uint32_t)tok->col;
+            fwrite(&ln, sizeof(uint32_t), 1, f);
+            fwrite(&cl, sizeof(uint32_t), 1, f);
+        }
+    }
+
+    fclose(f);
+    return 0;
+}
+
+void bore_index_free(bore_index_t *idx)
+{
+    if (!idx) return;
+
+    free(idx->root_path);
+
+    if (idx->files) {
+        for (uint32_t i = 0; i < idx->file_count; i++) {
+            free(idx->files[i].tokens);
+        }
+        free(idx->files);
+    }
+
+    free(idx);
+}
+
+bore_file_entry_t *bore_index_get_file(bore_index_t *idx, const char *path)
+{
+    if (!idx || !path) return NULL;
+
+    for (uint32_t i = 0; i < idx->file_count; i++) {
+        if (strcmp(idx->files[i].path, path) == 0) {
+            return &idx->files[i];
+        }
+    }
+    return NULL;
+}
+
+int bore_index_update_file(bore_index_t *idx, const char *path)
+{
+    if (!idx || !path) return -1;
+
+    /* Check if file exists and get current stats */
+    uint64_t mtime = bore_file_mtime(path);
+    uint64_t size = bore_file_size(path);
+    if (mtime == 0) return -1;
+
+    /* Find or create entry */
+    bore_file_entry_t *entry = bore_index_get_file(idx, path);
+
+    if (entry) {
+        /* Check if still valid */
+        if (entry->mtime == mtime && entry->size == size) {
+            return 0;  /* Still valid */
+        }
+        /* Invalidate - need to re-tokenize */
+        free(entry->tokens);
+        entry->tokens = NULL;
+        entry->token_count = 0;
+    } else {
+        /* Add new entry */
+        idx->files = bore_realloc(idx->files,
+                                   (idx->file_count + 1) * sizeof(bore_file_entry_t));
+        entry = &idx->files[idx->file_count++];
+        memset(entry, 0, sizeof(bore_file_entry_t));
+        strncpy(entry->path, path, BORE_MAX_PATH - 1);
+    }
+
+    /* Update entry */
+    entry->mtime = mtime;
+    entry->size = size;
+    entry->token_count = tokenize_file(path, &entry->tokens);
+
+    return 1;  /* Updated */
+}

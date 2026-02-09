@@ -1,0 +1,14 @@
+# Binaries
+bore
+test_bore
+
+# Object files
+*.o
+
+# Index cache
+.bore/
+
+# Editor files
+*.swp
+*~
+.DS_Store
