@@ -32,6 +32,9 @@ SRCS = $(SRCDIR)/main.c \
        $(SRCDIR)/wordnet.c \
        $(SRCDIR)/addendum.c \
        $(SRCDIR)/split.c \
+       $(SRCDIR)/patterns.c \
+       $(SRCDIR)/symbols.c \
+       $(SRCDIR)/dataflow.c \
        $(SRCDIR)/output.c \
        $(SRCDIR)/util.c
 

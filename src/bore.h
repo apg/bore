@@ -11,7 +11,7 @@
 #include <stdio.h>
 
 /* Version */
-#define BORE_VERSION "0.3.0"
+#define BORE_VERSION "0.4.0"
 
 /* Limits */
 #define BORE_MAX_PATH 4096
@@ -51,6 +51,24 @@ typedef struct {
     bool force_index;       /* --index: force reindex (unused) */
     bool ignore_case;       /* -i: case insensitive */
     bool invert_match;      /* -v: invert match */
+
+    /* Code analysis options */
+    bool defs_only;         /* --def: show only definitions */
+    bool refs_only;         /* --ref: show only references */
+    bool show_scope;        /* --scope: show enclosing function/class */
+
+    /* Symbol graph options */
+    bool build_index;       /* --build: build/update symbol index */
+    const char *callers;    /* --callers=FUNC: who calls this? */
+    const char *calls;      /* --calls=FUNC: what does this call? */
+    bool show_imports;      /* --imports: show import dependencies */
+    const char *imported_by; /* --imported-by=MODULE: who imports this? */
+    bool show_hierarchy;    /* --hierarchy: show module structure */
+
+    /* Data flow options */
+    const char *flow_from;  /* --from=VAR@FILE:LINE */
+    const char *flow_to;    /* --to=VAR@FILE:LINE */
+    bool taint_analysis;    /* --taint: find taint paths */
 
     /* Internal state */
     bool multiple_files;    /* showing multiple files */
@@ -171,6 +189,10 @@ void bore_output_init(bore_opts_t *opts);
 /* Print a match */
 void bore_print_match(const char *filename, int line_num, const char *line,
                       const bore_opts_t *opts, bool is_context);
+
+/* Print a match with scope information */
+void bore_print_match_with_scope(const char *filename, int line_num, const char *line,
+                                  const char *scope, const bore_opts_t *opts, bool is_context);
 
 /* Print file count */
 void bore_print_count(const char *filename, int count, const bore_opts_t *opts);

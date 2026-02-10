@@ -6,9 +6,12 @@
  * - Stopword filtering: common terms don't get expanded
  * - Score threshold: filter out low-quality matches
  * - Direct file scanning (no index)
+ * - Definition/reference detection
+ * - Scope extraction
  */
 
 #include "bore.h"
+#include "patterns.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -312,6 +315,19 @@ void bore_free_query(bore_query_t *q)
     free(q);
 }
 
+/* Proximity scoring thresholds */
+#define BORE_PROXIMITY_CLOSE    20   /* Characters for close proximity */
+#define BORE_PROXIMITY_MEDIUM   50   /* Characters for medium proximity */
+#define BORE_SCORE_PROX_CLOSE   50   /* Bonus for close proximity */
+#define BORE_SCORE_PROX_MEDIUM  20   /* Bonus for medium proximity */
+
+/* Token with position information */
+typedef struct {
+    char *text;
+    int start_pos;   /* Character position in line */
+    int end_pos;
+} bore_token_t;
+
 /*
  * Check if a line matches any of the expanded terms.
  * Returns match score (0 = no match, higher = better).
@@ -321,17 +337,19 @@ void bore_free_query(bore_query_t *q)
  * - BORE_SCORE_ABBREV (50): abbreviation match (first few synonyms from addendum)
  * - BORE_SCORE_SYNONYM (20): close synonym
  * - BORE_SCORE_DISTANT (5): distant synonym
+ * - Proximity bonus: +50 for terms within 20 chars, +20 for within 50 chars
  */
 static int line_matches(const char *line, bore_query_t *query,
                         const bore_opts_t *opts, bool *found_exact)
 {
     char *linecopy = bore_strdup(line);
-    char *words[BORE_MAX_TOKENS];
-    int word_count = 0;
+    bore_token_t tokens[BORE_MAX_TOKENS];
+    int token_count = 0;
 
-    /* Tokenize line */
+    /* Tokenize line with position tracking */
+    const char *base = linecopy;
     const char *p = linecopy;
-    while (*p && word_count < BORE_MAX_TOKENS) {
+    while (*p && token_count < BORE_MAX_TOKENS) {
         while (*p && !isalnum((unsigned char)*p)) p++;
         if (!*p) break;
 
@@ -340,7 +358,10 @@ static int line_matches(const char *line, bore_query_t *query,
 
         size_t len = (size_t)(p - start);
         if (len > 0 && len < BORE_MAX_WORD) {
-            words[word_count++] = bore_strndup(start, len);
+            tokens[token_count].text = bore_strndup(start, len);
+            tokens[token_count].start_pos = (int)(start - base);
+            tokens[token_count].end_pos = (int)(p - base);
+            token_count++;
         }
     }
 
@@ -348,15 +369,22 @@ static int line_matches(const char *line, bore_query_t *query,
     int terms_matched = 0;
     *found_exact = true;  /* Assume exact until proven otherwise */
 
+    /* Track match positions for proximity scoring */
+    int match_positions[BORE_MAX_TERMS];
+    for (int i = 0; i < BORE_MAX_TERMS; i++) {
+        match_positions[i] = -1;
+    }
+
     for (int i = 0; i < query->term_count; i++) {
         const bore_expansion_t *exp = &query->expansions[i];
         bool term_matched = false;
         bool exact_for_this_term = false;
         double term_score = 0.0;
+        int best_match_pos = -1;
 
-        for (int w = 0; w < word_count && !term_matched; w++) {
+        for (int w = 0; w < token_count && !term_matched; w++) {
             char *parts[BORE_MAX_TERMS];
-            int part_count = bore_split_identifier(words[w], parts, BORE_MAX_TERMS);
+            int part_count = bore_split_identifier(tokens[w].text, parts, BORE_MAX_TERMS);
 
             for (int pi = 0; pi < part_count && !term_matched; pi++) {
                 for (int t = 0; t < exp->count; t++) {
@@ -369,6 +397,7 @@ static int line_matches(const char *line, bore_query_t *query,
 
                     if (match) {
                         term_matched = true;
+                        best_match_pos = tokens[w].start_pos;
 
                         /* Determine score based on which term matched */
                         if (t == 0) {
@@ -396,6 +425,7 @@ static int line_matches(const char *line, bore_query_t *query,
         if (term_matched) {
             terms_matched++;
             score += term_score;
+            match_positions[i] = best_match_pos;
         }
 
         if (!exact_for_this_term) {
@@ -403,9 +433,37 @@ static int line_matches(const char *line, bore_query_t *query,
         }
     }
 
-    /* Free allocated words */
-    for (int i = 0; i < word_count; i++) {
-        free(words[i]);
+    /* Calculate proximity bonus for multi-term queries */
+    if (terms_matched >= 2 && query->term_count >= 2) {
+        double proximity_bonus = 0.0;
+        int proximity_pairs = 0;
+
+        for (int i = 0; i < query->term_count; i++) {
+            if (match_positions[i] < 0) continue;
+            for (int j = i + 1; j < query->term_count; j++) {
+                if (match_positions[j] < 0) continue;
+
+                int distance = match_positions[i] - match_positions[j];
+                if (distance < 0) distance = -distance;
+
+                if (distance <= BORE_PROXIMITY_CLOSE) {
+                    proximity_bonus += BORE_SCORE_PROX_CLOSE;
+                } else if (distance <= BORE_PROXIMITY_MEDIUM) {
+                    proximity_bonus += BORE_SCORE_PROX_MEDIUM;
+                }
+                proximity_pairs++;
+            }
+        }
+
+        /* Average the proximity bonus if we have multiple pairs */
+        if (proximity_pairs > 0) {
+            score += proximity_bonus / proximity_pairs;
+        }
+    }
+
+    /* Free allocated tokens */
+    for (int i = 0; i < token_count; i++) {
+        free(tokens[i].text);
     }
     free(linecopy);
 
@@ -448,6 +506,29 @@ static char **read_lines_for_output(const char *path, int max_line)
 }
 
 /*
+ * Get the primary search term for definition/reference detection.
+ * Returns the first space-separated term from the original query.
+ * The returned string is allocated and must be freed by the caller.
+ */
+static char *get_primary_term(bore_query_t *query)
+{
+    if (!query || !query->original) {
+        return NULL;
+    }
+
+    /* Skip leading whitespace */
+    const char *p = query->original;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return NULL;
+
+    /* Find end of first term */
+    const char *start = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+
+    return bore_strndup(start, (size_t)(p - start));
+}
+
+/*
  * Search a single file.
  * Returns number of matches found.
  */
@@ -466,9 +547,20 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
         return 0;
     }
 
+    /* Detect language for definition/reference detection */
+    bore_lang_t lang = bore_detect_language(path);
+    char *primary_term = get_primary_term(query);
+
     /* Read file and search line by line */
     int line_cap = 256;
     int *line_scores = bore_calloc((size_t)line_cap, sizeof(int));
+    bore_match_type_t *match_types = NULL;
+
+    /* Allocate match type tracking if needed */
+    if (opts->defs_only || opts->refs_only) {
+        match_types = bore_calloc((size_t)line_cap, sizeof(bore_match_type_t));
+    }
+
     int max_line = 0;
     bool any_exact_match = false;
 
@@ -479,6 +571,10 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
             line_cap *= 2;
             line_scores = bore_realloc(line_scores, (size_t)line_cap * sizeof(int));
             memset(line_scores + max_line, 0, (size_t)(line_cap - max_line) * sizeof(int));
+            if (match_types) {
+                match_types = bore_realloc(match_types, (size_t)line_cap * sizeof(bore_match_type_t));
+                memset(match_types + max_line, 0, (size_t)(line_cap - max_line) * sizeof(bore_match_type_t));
+            }
         }
 
         size_t len = strlen(linebuf);
@@ -488,6 +584,12 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
         line_scores[max_line] = line_matches(linebuf, query, opts, &found_exact);
         if (line_scores[max_line] > 0 && found_exact) {
             any_exact_match = true;
+        }
+
+        /* Check if this is a definition or reference */
+        if (match_types && line_scores[max_line] > 0 && primary_term) {
+            match_types[max_line] = bore_check_definition(linebuf, primary_term,
+                                                           lang, opts->ignore_case);
         }
     }
     fclose(f);
@@ -508,7 +610,16 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
                 line_num++;
                 if (line_num <= max_line) {
                     bool found_exact;
+                    size_t len = strlen(linebuf);
+                    if (len > 0 && linebuf[len-1] == '\n') linebuf[len-1] = '\0';
+
                     line_scores[line_num] = line_matches(linebuf, query, opts, &found_exact);
+
+                    /* Update match type */
+                    if (match_types && line_scores[line_num] > 0 && primary_term) {
+                        match_types[line_num] = bore_check_definition(linebuf, primary_term,
+                                                                       lang, opts->ignore_case);
+                    }
                 }
             }
             fclose(f);
@@ -522,10 +633,23 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
         }
     }
 
-    /* Apply score threshold and count matches */
+    /* Apply score threshold and def/ref filtering */
     int match_count = 0;
     for (int i = 1; i <= max_line; i++) {
         if (line_scores[i] >= BORE_SCORE_THRESHOLD) {
+            /* Apply definition/reference filter */
+            if (opts->defs_only && match_types) {
+                if (match_types[i] != BORE_MATCH_DEFINITION) {
+                    line_scores[i] = 0;
+                    continue;
+                }
+            }
+            if (opts->refs_only && match_types) {
+                if (match_types[i] != BORE_MATCH_REFERENCE) {
+                    line_scores[i] = 0;
+                    continue;
+                }
+            }
             match_count++;
         } else {
             line_scores[i] = 0;
@@ -534,6 +658,8 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
 
     if (match_count == 0) {
         free(line_scores);
+        free(match_types);
+        free(primary_term);
         return 0;
     }
 
@@ -551,6 +677,8 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
         char **lines = read_lines_for_output(path, max_line);
         if (!lines) {
             free(line_scores);
+            free(match_types);
+            free(primary_term);
             return match_count;
         }
 
@@ -570,13 +698,21 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
                 }
                 need_separator = (opts->before_context > 0 || opts->after_context > 0);
 
+                /* Extract scope if requested */
+                char *scope = NULL;
+                if (opts->show_scope) {
+                    scope = bore_extract_scope(lines, max_line, i, lang);
+                }
+
                 for (int j = start; j <= end; j++) {
                     if (j > last_printed && lines[j]) {
                         bool is_match = (line_scores[j] > 0);
-                        bore_print_match(path, j, lines[j], opts, !is_match);
+                        bore_print_match_with_scope(path, j, lines[j], scope, opts, !is_match);
                         last_printed = j;
                     }
                 }
+
+                free(scope);
             }
         }
 
@@ -588,6 +724,8 @@ int bore_search_file(const char *path, bore_query_t *query, const bore_opts_t *o
     }
 
     free(line_scores);
+    free(match_types);
+    free(primary_term);
     return match_count;
 }
 

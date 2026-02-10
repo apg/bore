@@ -5,18 +5,32 @@
  * - Abbreviations (fn, func, function)
  * - Programming concepts (iterate, loop, traverse)
  * - Common misspellings and variations
+ *
+ * Supports local addendum files at .bore/addendum in project root.
+ * Format: one synonym group per line, comma-separated
+ *   # This is a comment
+ *   get,fetch,retrieve,obtain
+ *   config,configuration,settings,cfg
  */
 
 #include "bore.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
+#include <unistd.h>
+
+/* Maximum words per synonym group */
+#define MAX_GROUP_SIZE 16
+
+/* Maximum local groups from .bore/addendum */
+#define MAX_LOCAL_GROUPS 256
 
 /*
- * Synonym groups - each array is a set of equivalent terms.
+ * Built-in synonym groups - each array is a set of equivalent terms.
  * First term in each group is the "canonical" form.
  */
-static const char *synonym_groups[][16] = {
+static const char *builtin_groups[][MAX_GROUP_SIZE] = {
     /* Abbreviations */
     {"function", "func", "fn", "fun", "method", "procedure", "proc", "routine", "subroutine", NULL},
     {"string", "str", "text", NULL},
@@ -77,7 +91,7 @@ static const char *synonym_groups[][16] = {
     {"standard", "std", NULL},
     {"original", "orig", NULL},
     {"calculate", "calc", "compute", NULL},
-    {"initialize", "init", "setup", "setup", NULL},
+    {"initialize", "init", "setup", NULL},
     {"terminate", "term", "shutdown", "cleanup", NULL},
     {"synchronize", "sync", NULL},
     {"asynchronous", "async", NULL},
@@ -149,7 +163,6 @@ static const char *synonym_groups[][16] = {
     {"open", "fopen", NULL},
     {"close", "fclose", NULL},
     {"write", "fwrite", "output", "print", "emit", NULL},
-    {"read", "fread", "input", "scan", NULL},
     {"append", "push", "add", NULL},
     {"seek", "fseek", "position", NULL},
     {"flush", "fflush", NULL},
@@ -215,7 +228,7 @@ static const char *synonym_groups[][16] = {
     {"contains", "includes", "has", "in", NULL},
     {"empty", "blank", "nil", "null", "none", "void", NULL},
     {"split", "separate", "tokenize", "explode", NULL},
-    {"join", "concat", "combine", "merge", "implode", NULL},
+    {"concat", "combine", "merge", "implode", NULL},
     {"trim", "strip", "chomp", NULL},
     {"replace", "substitute", "sub", "swap", NULL},
     {"match", "find", "search", "regex", "regexp", NULL},
@@ -257,16 +270,23 @@ static const char *synonym_groups[][16] = {
     {"blur", "unfocus", "inactive", NULL},
     {"submit", "send", "post", NULL},
     {"cancel", "abort", "dismiss", NULL},
-    {"change", "modify", "update", NULL},
     {"select", "choose", "pick", NULL},
 
     {NULL}  /* Terminator */
 };
 
-/* Lookup table: word -> index into synonym_groups */
+/* Count of built-in groups (computed at init time) */
+static int builtin_group_count = 0;
+
+/* Local synonym groups loaded from .bore/addendum */
+static char *local_groups[MAX_LOCAL_GROUPS][MAX_GROUP_SIZE];
+static int local_group_count = 0;
+
+/* Lookup table entry: word -> group info */
 typedef struct {
     const char *word;
-    int group_idx;
+    int group_idx;      /* Index into groups */
+    bool is_local;      /* true if from local addendum */
 } addendum_entry_t;
 
 static addendum_entry_t *addendum_table = NULL;
@@ -280,14 +300,147 @@ static int entry_cmp(const void *a, const void *b)
     return strcasecmp(ea->word, eb->word);
 }
 
+/*
+ * Find .bore/addendum by walking up from current directory.
+ * Returns allocated path string or NULL if not found.
+ */
+static char *find_local_addendum(void)
+{
+    char cwd[BORE_MAX_PATH];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        return NULL;
+    }
+
+    char path[BORE_MAX_PATH];
+    char *dir = cwd;
+
+    while (dir && *dir) {
+        snprintf(path, sizeof(path), "%s/.bore/addendum", dir);
+        if (bore_file_exists(path)) {
+            return bore_strdup(path);
+        }
+
+        /* Move to parent directory */
+        char *last_slash = strrchr(dir, '/');
+        if (!last_slash || last_slash == dir) {
+            break;
+        }
+        *last_slash = '\0';
+    }
+
+    return NULL;
+}
+
+/*
+ * Parse a single line from addendum file into a synonym group.
+ * Format: word1,word2,word3  (comma-separated, no spaces)
+ * Returns number of words parsed, or 0 on error/comment.
+ */
+static int parse_addendum_line(const char *line, char **group, int max_words)
+{
+    /* Skip leading whitespace */
+    while (*line && isspace((unsigned char)*line)) line++;
+
+    /* Skip empty lines and comments */
+    if (!*line || *line == '#') {
+        return 0;
+    }
+
+    char *copy = bore_strdup(line);
+    int count = 0;
+
+    char *saveptr;
+    char *tok = strtok_r(copy, ",", &saveptr);
+    while (tok && count < max_words - 1) {
+        /* Trim whitespace */
+        while (*tok && isspace((unsigned char)*tok)) tok++;
+        char *end = tok + strlen(tok) - 1;
+        while (end > tok && isspace((unsigned char)*end)) *end-- = '\0';
+
+        if (*tok) {
+            group[count++] = bore_strdup(tok);
+        }
+        tok = strtok_r(NULL, ",", &saveptr);
+    }
+
+    free(copy);
+
+    if (count > 0) {
+        group[count] = NULL;  /* Terminate */
+    }
+
+    return count;
+}
+
+/*
+ * Load local addendum from .bore/addendum file.
+ */
+static void load_local_addendum(void)
+{
+    char *path = find_local_addendum();
+    if (!path) {
+        return;
+    }
+
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f) {
+        return;
+    }
+
+    char line[1024];
+    while (fgets(line, sizeof(line), f) && local_group_count < MAX_LOCAL_GROUPS) {
+        /* Remove newline */
+        size_t len = strlen(line);
+        if (len > 0 && line[len-1] == '\n') {
+            line[len-1] = '\0';
+        }
+
+        int count = parse_addendum_line(line, local_groups[local_group_count], MAX_GROUP_SIZE);
+        if (count >= 2) {  /* Need at least 2 words for synonyms */
+            local_group_count++;
+        }
+    }
+
+    fclose(f);
+}
+
+/*
+ * Free local addendum memory.
+ */
+static void free_local_addendum(void)
+{
+    for (int g = 0; g < local_group_count; g++) {
+        for (int w = 0; local_groups[g][w]; w++) {
+            free(local_groups[g][w]);
+            local_groups[g][w] = NULL;
+        }
+    }
+    local_group_count = 0;
+}
+
 int bore_addendum_init(void)
 {
     if (addendum_table) return 0;  /* Already initialized */
 
+    /* Load local addendum first */
+    load_local_addendum();
+
+    /* Count built-in groups */
+    builtin_group_count = 0;
+    for (int g = 0; builtin_groups[g][0]; g++) {
+        builtin_group_count++;
+    }
+
     /* Count total words */
     int total = 0;
-    for (int g = 0; synonym_groups[g][0]; g++) {
-        for (int w = 0; synonym_groups[g][w]; w++) {
+    for (int g = 0; g < builtin_group_count; g++) {
+        for (int w = 0; builtin_groups[g][w]; w++) {
+            total++;
+        }
+    }
+    for (int g = 0; g < local_group_count; g++) {
+        for (int w = 0; local_groups[g][w]; w++) {
             total++;
         }
     }
@@ -295,11 +448,22 @@ int bore_addendum_init(void)
     addendum_table = bore_malloc((size_t)total * sizeof(addendum_entry_t));
     addendum_count = 0;
 
-    /* Build lookup table */
-    for (int g = 0; synonym_groups[g][0]; g++) {
-        for (int w = 0; synonym_groups[g][w]; w++) {
-            addendum_table[addendum_count].word = synonym_groups[g][w];
+    /* Add built-in groups to lookup table */
+    for (int g = 0; g < builtin_group_count; g++) {
+        for (int w = 0; builtin_groups[g][w]; w++) {
+            addendum_table[addendum_count].word = builtin_groups[g][w];
             addendum_table[addendum_count].group_idx = g;
+            addendum_table[addendum_count].is_local = false;
+            addendum_count++;
+        }
+    }
+
+    /* Add local groups to lookup table */
+    for (int g = 0; g < local_group_count; g++) {
+        for (int w = 0; local_groups[g][w]; w++) {
+            addendum_table[addendum_count].word = local_groups[g][w];
+            addendum_table[addendum_count].group_idx = g;
+            addendum_table[addendum_count].is_local = true;
             addendum_count++;
         }
     }
@@ -315,6 +479,9 @@ void bore_addendum_cleanup(void)
     free(addendum_table);
     addendum_table = NULL;
     addendum_count = 0;
+
+    free_local_addendum();
+    builtin_group_count = 0;
 }
 
 int bore_addendum_lookup(const char *term, const char **synonyms, int max)
@@ -323,7 +490,7 @@ int bore_addendum_lookup(const char *term, const char **synonyms, int max)
         return 0;
 
     /* Binary search for the term */
-    addendum_entry_t key = {.word = term, .group_idx = 0};
+    addendum_entry_t key = {.word = term, .group_idx = 0, .is_local = false};
     const addendum_entry_t *found = bsearch(&key, addendum_table, (size_t)addendum_count,
                                              sizeof(addendum_entry_t), entry_cmp);
     if (!found)
@@ -331,12 +498,19 @@ int bore_addendum_lookup(const char *term, const char **synonyms, int max)
 
     /* Return all other words in the same group */
     int count = 0;
-    const char **group = synonym_groups[found->group_idx];
-
-    for (int i = 0; group[i] && count < max; i++) {
-        /* Don't include the search term itself */
-        if (strcasecmp(group[i], term) != 0) {
-            synonyms[count++] = group[i];
+    if (found->is_local) {
+        char **group = local_groups[found->group_idx];
+        for (int i = 0; group[i] && count < max; i++) {
+            if (strcasecmp(group[i], term) != 0) {
+                synonyms[count++] = group[i];
+            }
+        }
+    } else {
+        const char **group = builtin_groups[found->group_idx];
+        for (int i = 0; group[i] && count < max; i++) {
+            if (strcasecmp(group[i], term) != 0) {
+                synonyms[count++] = group[i];
+            }
         }
     }
 

@@ -3,6 +3,8 @@
  */
 
 #include "bore.h"
+#include "symbols.h"
+#include "dataflow.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,24 @@ static void print_usage(void)
         "  -i, --ignore-case  Case insensitive search\n"
         "  -v, --invert       Invert match (show non-matching lines)\n"
         "  -r, --recursive    Search directories recursively (default)\n"
+        "\n"
+        "Code analysis:\n"
+        "  --def              Show only definitions (functions, classes, etc.)\n"
+        "  --ref              Show only references/usages\n"
+        "  --scope            Show enclosing function/class context\n"
+        "\n"
+        "Symbol graph (relationships):\n"
+        "  --build            Build/update symbol index\n"
+        "  --callers=FUNC     Show what calls this function\n"
+        "  --calls=FUNC       Show what this function calls\n"
+        "  --imports          Show import dependencies for files\n"
+        "  --imported-by=MOD  Show what imports this module\n"
+        "  --hierarchy        Show module/class structure\n"
+        "\n"
+        "Data flow analysis:\n"
+        "  --from=VAR@FILE:LINE  Where does this value come from?\n"
+        "  --to=VAR@FILE:LINE    Where does this value go?\n"
+        "  --taint               Find external input -> output paths\n"
         "\n"
         "Output control:\n"
         "  -c, --count        Show only count of matches per file\n"
@@ -51,6 +71,9 @@ static void print_usage(void)
         "  bore -e \"fetchUser\" .          Exact match only\n"
         "  bore -c \"delete\" lib/          Count matches per file\n"
         "  bore -C 3 \"auth\" src/auth/     Show 3 lines of context\n"
+        "  bore --def \"UserService\" src/  Find where UserService is defined\n"
+        "  bore --ref \"validate\" src/     Find usages of validate\n"
+        "  bore --scope \"error\" src/      Show function context for matches\n"
     );
 }
 
@@ -58,6 +81,22 @@ static void print_version(void)
 {
     printf("bore %s\n", BORE_VERSION);
 }
+
+/* Long option codes for options without short equivalents */
+enum {
+    OPT_DEF = 256,
+    OPT_REF,
+    OPT_SCOPE,
+    OPT_BUILD,
+    OPT_CALLERS,
+    OPT_CALLS,
+    OPT_IMPORTS,
+    OPT_IMPORTED_BY,
+    OPT_HIERARCHY,
+    OPT_FROM,
+    OPT_TO,
+    OPT_TAINT
+};
 
 static struct option long_options[] = {
     {"exact",         no_argument,       0, 'e'},
@@ -71,6 +110,18 @@ static struct option long_options[] = {
     {"with-filename", no_argument,       0, 'H'},
     {"quiet",         no_argument,       0, 'q'},
     {"index",         no_argument,       0, 'I'},
+    {"def",           no_argument,       0, OPT_DEF},
+    {"ref",           no_argument,       0, OPT_REF},
+    {"scope",         no_argument,       0, OPT_SCOPE},
+    {"build",         no_argument,       0, OPT_BUILD},
+    {"callers",       required_argument, 0, OPT_CALLERS},
+    {"calls",         required_argument, 0, OPT_CALLS},
+    {"imports",       no_argument,       0, OPT_IMPORTS},
+    {"imported-by",   required_argument, 0, OPT_IMPORTED_BY},
+    {"hierarchy",     no_argument,       0, OPT_HIERARCHY},
+    {"from",          required_argument, 0, OPT_FROM},
+    {"to",            required_argument, 0, OPT_TO},
+    {"taint",         no_argument,       0, OPT_TAINT},
     {"help",          no_argument,       0, '?'},
     {"version",       no_argument,       0, 'V'},
     {0, 0, 0, 0}
@@ -131,6 +182,42 @@ int main(int argc, char **argv)
         case 'I':
             opts.force_index = true;
             break;
+        case OPT_DEF:
+            opts.defs_only = true;
+            break;
+        case OPT_REF:
+            opts.refs_only = true;
+            break;
+        case OPT_SCOPE:
+            opts.show_scope = true;
+            break;
+        case OPT_BUILD:
+            opts.build_index = true;
+            break;
+        case OPT_CALLERS:
+            opts.callers = optarg;
+            break;
+        case OPT_CALLS:
+            opts.calls = optarg;
+            break;
+        case OPT_IMPORTS:
+            opts.show_imports = true;
+            break;
+        case OPT_IMPORTED_BY:
+            opts.imported_by = optarg;
+            break;
+        case OPT_HIERARCHY:
+            opts.show_hierarchy = true;
+            break;
+        case OPT_FROM:
+            opts.flow_from = optarg;
+            break;
+        case OPT_TO:
+            opts.flow_to = optarg;
+            break;
+        case OPT_TAINT:
+            opts.taint_analysis = true;
+            break;
         case 'V':
             print_version();
             return 0;
@@ -141,19 +228,217 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Need at least a pattern */
+    /* Collect paths (default to current directory) */
+    static const char *default_path = ".";
+    const char **paths = NULL;
+    int path_count;
+    const char *pattern = NULL;
+
+    /* Check if we have a symbol graph command */
+    bool is_symbol_cmd = opts.build_index || opts.callers || opts.calls ||
+                         opts.show_imports || opts.imported_by || opts.show_hierarchy;
+
+    if (is_symbol_cmd) {
+        /* Symbol graph commands: path is optional, no pattern required */
+        if (optind < argc) {
+            path_count = argc - optind;
+            paths = bore_malloc((size_t)path_count * sizeof(const char *));
+            for (int i = 0; i < path_count; i++) {
+                paths[i] = argv[optind + i];
+            }
+        } else {
+            paths = &default_path;
+            path_count = 1;
+        }
+
+        /* Handle symbol graph commands */
+        int result = BORE_EXIT_MATCH;
+        bore_symbol_index_t *idx = NULL;
+
+        if (opts.build_index) {
+            /* Build new index */
+            idx = bore_index_new();
+            for (int i = 0; i < path_count; i++) {
+                if (bore_index_build(idx, paths[i], true) != 0) {
+                    bore_warn("failed to index '%s'", paths[i]);
+                }
+            }
+            if (bore_index_save(idx, paths[0]) != 0) {
+                bore_error("failed to save index");
+                result = BORE_EXIT_ERROR;
+            } else {
+                printf("Index built: %d symbols, %d calls, %d imports\n",
+                       idx->symbol_count, idx->call_edge_count, idx->import_edge_count);
+            }
+        } else {
+            /* Load existing index */
+            idx = bore_index_load(paths[0]);
+            if (!idx) {
+                bore_error("no index found. Run 'bore --build' first");
+                if (paths != &default_path) free((void *)paths);
+                return BORE_EXIT_ERROR;
+            }
+        }
+
+        if (opts.callers && idx) {
+            int count;
+            bore_call_edge_t **edges = bore_index_callers(idx, opts.callers, &count);
+            if (count == 0) {
+                printf("No callers found for '%s'\n", opts.callers);
+                result = BORE_EXIT_NO_MATCH;
+            } else {
+                printf("Callers of '%s':\n", opts.callers);
+                for (int i = 0; i < count; i++) {
+                    printf("  %s:%d: %s()\n",
+                           edges[i]->file_path, edges[i]->line, edges[i]->caller->name);
+                }
+                free(edges);
+            }
+        }
+
+        if (opts.calls && idx) {
+            int count;
+            bore_call_edge_t **edges = bore_index_calls(idx, opts.calls, &count);
+            if (count == 0) {
+                printf("No calls found from '%s'\n", opts.calls);
+                result = BORE_EXIT_NO_MATCH;
+            } else {
+                printf("'%s' calls:\n", opts.calls);
+                for (int i = 0; i < count; i++) {
+                    printf("  %s:%d: %s()\n",
+                           edges[i]->file_path, edges[i]->line, edges[i]->callee->name);
+                }
+                free(edges);
+            }
+        }
+
+        if (opts.imported_by && idx) {
+            int count;
+            bore_import_edge_t **edges = bore_index_imported_by(idx, opts.imported_by, &count);
+            if (count == 0) {
+                printf("No files import '%s'\n", opts.imported_by);
+                result = BORE_EXIT_NO_MATCH;
+            } else {
+                printf("'%s' is imported by:\n", opts.imported_by);
+                for (int i = 0; i < count; i++) {
+                    printf("  %s:%d\n", edges[i]->importer_path, edges[i]->line);
+                }
+                free(edges);
+            }
+        }
+
+        if (opts.show_hierarchy && idx) {
+            bore_index_print_hierarchy(idx, stdout);
+        }
+
+        bore_index_free(idx);
+        if (paths != &default_path) free((void *)paths);
+        return result;
+    }
+
+    /* Check for data flow commands */
+    bool is_flow_cmd = opts.flow_from || opts.flow_to || opts.taint_analysis;
+
+    if (is_flow_cmd) {
+        if (optind < argc) {
+            path_count = argc - optind;
+            paths = bore_malloc((size_t)path_count * sizeof(const char *));
+            for (int i = 0; i < path_count; i++) {
+                paths[i] = argv[optind + i];
+            }
+        } else {
+            paths = &default_path;
+            path_count = 1;
+        }
+
+        int result = BORE_EXIT_MATCH;
+
+        if (opts.flow_from) {
+            /* Parse VAR@FILE:LINE */
+            char *spec = bore_strdup(opts.flow_from);
+            char *at = strchr(spec, '@');
+            if (!at) {
+                bore_error("Invalid --from format. Use: VAR@FILE:LINE");
+                free(spec);
+                if (paths != &default_path) free((void *)paths);
+                return BORE_EXIT_ERROR;
+            }
+            *at = '\0';
+            char *var = spec;
+            char *file = at + 1;
+            char *colon = strrchr(file, ':');
+            int line = 0;
+            if (colon) {
+                *colon = '\0';
+                line = atoi(colon + 1);
+            }
+
+            bore_flow_result_t *res = bore_flow_analyze_from(file, line, var);
+            if (res) {
+                bore_flow_print_result(res, stdout);
+                bore_flow_free_result(res);
+            } else {
+                printf("No data flow found for '%s'\n", var);
+                result = BORE_EXIT_NO_MATCH;
+            }
+            free(spec);
+        }
+
+        if (opts.flow_to) {
+            /* Parse VAR@FILE:LINE */
+            char *spec = bore_strdup(opts.flow_to);
+            char *at = strchr(spec, '@');
+            if (!at) {
+                bore_error("Invalid --to format. Use: VAR@FILE:LINE");
+                free(spec);
+                if (paths != &default_path) free((void *)paths);
+                return BORE_EXIT_ERROR;
+            }
+            *at = '\0';
+            char *var = spec;
+            char *file = at + 1;
+            char *colon = strrchr(file, ':');
+            int line = 0;
+            if (colon) {
+                *colon = '\0';
+                line = atoi(colon + 1);
+            }
+
+            bore_flow_result_t *res = bore_flow_analyze_to(file, line, var);
+            if (res) {
+                bore_flow_print_result(res, stdout);
+                bore_flow_free_result(res);
+            } else {
+                printf("No usages found for '%s'\n", var);
+                result = BORE_EXIT_NO_MATCH;
+            }
+            free(spec);
+        }
+
+        if (opts.taint_analysis) {
+            for (int i = 0; i < path_count; i++) {
+                bore_taint_path_t *taint = bore_flow_find_taint(paths[i]);
+                if (taint) {
+                    bore_flow_print_taint(taint, stdout);
+                    bore_flow_free_taint(taint);
+                } else {
+                    printf("No taint paths found in %s\n", paths[i]);
+                }
+            }
+        }
+
+        if (paths != &default_path) free((void *)paths);
+        return result;
+    }
+
+    /* Normal search: need at least a pattern */
     if (optind >= argc) {
         bore_error("missing search pattern");
         print_usage();
         return BORE_EXIT_ERROR;
     }
 
-    const char *pattern = argv[optind++];
-
-    /* Collect paths (default to current directory) */
-    static const char *default_path = ".";
-    const char **paths = NULL;
-    int path_count;
+    pattern = argv[optind++];
 
     if (optind < argc) {
         path_count = argc - optind;

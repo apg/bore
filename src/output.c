@@ -23,8 +23,17 @@ void bore_output_init(bore_opts_t *opts)
     use_colors = isatty(STDOUT_FILENO);
 }
 
+/* Color for scope display */
+#define COLOR_SCOPE   "\033[33m"   /* Yellow */
+
 void bore_print_match(const char *filename, int line_num, const char *line,
                       const bore_opts_t *opts, bool is_context)
+{
+    bore_print_match_with_scope(filename, line_num, line, NULL, opts, is_context);
+}
+
+void bore_print_match_with_scope(const char *filename, int line_num, const char *line,
+                                  const char *scope, const bore_opts_t *opts, bool is_context)
 {
     char sep = is_context ? '-' : ':';
 
@@ -40,6 +49,11 @@ void bore_print_match(const char *filename, int line_num, const char *line,
                    COLOR_LINE, line_num, COLOR_RESET,
                    COLOR_SEP, sep, COLOR_RESET);
         }
+        if (scope && opts->show_scope && !is_context) {
+            printf("%s[%s]%s%s%c%s",
+                   COLOR_SCOPE, scope, COLOR_RESET,
+                   COLOR_SEP, sep, COLOR_RESET);
+        }
         printf("%s\n", line);
     } else {
         /* Plain output */
@@ -48,6 +62,9 @@ void bore_print_match(const char *filename, int line_num, const char *line,
         }
         if (opts->line_numbers) {
             printf("%d%c", line_num, sep);
+        }
+        if (scope && opts->show_scope && !is_context) {
+            printf("[%s]%c", scope, sep);
         }
         printf("%s\n", line);
     }
