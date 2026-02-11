@@ -447,6 +447,124 @@ static bore_symbol_t *extract_def_rust(const char *line, int line_num,
     return sym;
 }
 
+/* Extract OCaml/SML definition */
+static bore_symbol_t *extract_def_ml(const char *line, int line_num,
+                                      const char *file_path)
+{
+    const char *p = skip_ws(line);
+    bore_sym_kind_t kind;
+
+    /* Skip comments */
+    if (strncmp(p, "(*", 2) == 0) {
+        return NULL;
+    }
+
+    /* let NAME or let rec NAME (OCaml function/value) */
+    if (strncmp(p, "let", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+        p = skip_ws(p + 3);
+        /* Handle "let rec" */
+        if (strncmp(p, "rec", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+            p = skip_ws(p + 3);
+        }
+        const char *end;
+        char *name = extract_ident(p, &end);
+        if (name) {
+            bore_symbol_t *sym = symbol_new(name, BORE_SYM_FUNCTION, file_path, line_num);
+            free(name);
+            return sym;
+        }
+        return NULL;
+    }
+
+    /* val NAME (SML value) */
+    if (strncmp(p, "val", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+        p = skip_ws(p + 3);
+        /* Handle "val rec" */
+        if (strncmp(p, "rec", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+            p = skip_ws(p + 3);
+        }
+        const char *end;
+        char *name = extract_ident(p, &end);
+        if (name) {
+            bore_symbol_t *sym = symbol_new(name, BORE_SYM_FUNCTION, file_path, line_num);
+            free(name);
+            return sym;
+        }
+        return NULL;
+    }
+
+    /* fun NAME (SML function) */
+    if (strncmp(p, "fun", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+        p = skip_ws(p + 3);
+        const char *end;
+        char *name = extract_ident(p, &end);
+        if (name) {
+            bore_symbol_t *sym = symbol_new(name, BORE_SYM_FUNCTION, file_path, line_num);
+            free(name);
+            return sym;
+        }
+        return NULL;
+    }
+
+    /* type NAME or datatype NAME */
+    if (strncmp(p, "type", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
+        p = skip_ws(p + 4);
+        kind = BORE_SYM_TYPE;
+    } else if (strncmp(p, "datatype", 8) == 0 && !is_ident_char((unsigned char)p[8])) {
+        p = skip_ws(p + 8);
+        kind = BORE_SYM_TYPE;
+    } else if (strncmp(p, "module", 6) == 0 && !is_ident_char((unsigned char)p[6])) {
+        /* module NAME or module type NAME (OCaml) */
+        p = skip_ws(p + 6);
+        if (strncmp(p, "type", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
+            p = skip_ws(p + 4);
+            kind = BORE_SYM_INTERFACE;
+        } else {
+            kind = BORE_SYM_MODULE;
+        }
+    } else if (strncmp(p, "structure", 9) == 0 && !is_ident_char((unsigned char)p[9])) {
+        /* structure NAME (SML) */
+        p = skip_ws(p + 9);
+        kind = BORE_SYM_MODULE;
+    } else if (strncmp(p, "signature", 9) == 0 && !is_ident_char((unsigned char)p[9])) {
+        /* signature NAME (SML) */
+        p = skip_ws(p + 9);
+        kind = BORE_SYM_INTERFACE;
+    } else if (strncmp(p, "functor", 7) == 0 && !is_ident_char((unsigned char)p[7])) {
+        /* functor NAME (SML) */
+        p = skip_ws(p + 7);
+        kind = BORE_SYM_MODULE;
+    } else if (strncmp(p, "exception", 9) == 0 && !is_ident_char((unsigned char)p[9])) {
+        /* exception NAME */
+        p = skip_ws(p + 9);
+        kind = BORE_SYM_TYPE;
+    } else if (strncmp(p, "class", 5) == 0 && !is_ident_char((unsigned char)p[5])) {
+        /* class NAME (OCaml) */
+        p = skip_ws(p + 5);
+        /* Skip "type" for "class type" */
+        if (strncmp(p, "type", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
+            p = skip_ws(p + 4);
+        }
+        /* Skip "virtual" for "class virtual" */
+        if (strncmp(p, "virtual", 7) == 0 && !is_ident_char((unsigned char)p[7])) {
+            p = skip_ws(p + 7);
+        }
+        kind = BORE_SYM_CLASS;
+    } else {
+        return NULL;
+    }
+
+    const char *end;
+    char *name = extract_ident(p, &end);
+    if (name) {
+        bore_symbol_t *sym = symbol_new(name, kind, file_path, line_num);
+        free(name);
+        return sym;
+    }
+
+    return NULL;
+}
+
 /* Extract function calls from a line */
 static void extract_calls(const char *line, int line_num, const char *file_path,
                           bore_symbol_t *current_func, bore_symbol_index_t *idx)
@@ -638,6 +756,28 @@ static void extract_imports(const char *line, int line_num, const char *file_pat
         }
         break;
 
+    case BORE_LANG_OCAML:
+    case BORE_LANG_SML:
+        /* open Module or include Module */
+        if (strncmp(p, "open", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
+            p = skip_ws(p + 4);
+            const char *end;
+            char *name = extract_ident(p, &end);
+            if (name) {
+                index_add_import_edge(idx, file_path, name, line_num);
+                free(name);
+            }
+        } else if (strncmp(p, "include", 7) == 0 && !is_ident_char((unsigned char)p[7])) {
+            p = skip_ws(p + 7);
+            const char *end;
+            char *name = extract_ident(p, &end);
+            if (name) {
+                index_add_import_edge(idx, file_path, name, line_num);
+                free(name);
+            }
+        }
+        break;
+
     case BORE_LANG_UNKNOWN:
     case BORE_LANG_JAVA:
     case BORE_LANG_RUBY:
@@ -714,6 +854,11 @@ int bore_extract_symbols(const char *path, bore_symbol_index_t *idx)
             sym = extract_def_rust(linebuf, line_num, path);
             break;
 
+        case BORE_LANG_OCAML:
+        case BORE_LANG_SML:
+            sym = extract_def_ml(linebuf, line_num, path);
+            break;
+
         case BORE_LANG_UNKNOWN:
         case BORE_LANG_JAVA:
         case BORE_LANG_RUBY:
@@ -752,6 +897,7 @@ static bool is_searchable_file(const char *path)
         ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp",
         ".go", ".py", ".js", ".jsx", ".ts", ".tsx",
         ".rs", ".java", ".rb", ".php", ".swift",
+        ".ml", ".mli", ".sml", ".sig", ".fun",
         NULL
     };
 

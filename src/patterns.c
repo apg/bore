@@ -71,6 +71,15 @@ static const struct {
     {".bash", BORE_LANG_SHELL},
     {".zsh", BORE_LANG_SHELL},
 
+    /* OCaml */
+    {".ml", BORE_LANG_OCAML},
+    {".mli", BORE_LANG_OCAML},
+
+    /* Standard ML */
+    {".sml", BORE_LANG_SML},
+    {".sig", BORE_LANG_SML},
+    {".fun", BORE_LANG_SML},
+
     {NULL, BORE_LANG_UNKNOWN}
 };
 
@@ -91,7 +100,9 @@ static const char *lang_names[] = {
     "kotlin",
     "scala",
     "lua",
-    "shell"
+    "shell",
+    "ocaml",
+    "sml"
 };
 
 bore_lang_t bore_detect_language(const char *path)
@@ -665,6 +676,152 @@ static bore_match_type_t check_shell_definition(const char *line, const char *id
     return BORE_MATCH_NONE;
 }
 
+/* OCaml/SML definition detection */
+static bore_match_type_t check_ml_definition(const char *line, const char *ident, bool ignore_case)
+{
+    const char *p = skip_ws(line);
+
+    /* Skip comments */
+    if (strncmp(p, "(*", 2) == 0) {
+        return BORE_MATCH_NONE;
+    }
+
+    /* let NAME or let rec NAME (OCaml) */
+    if (starts_with_keyword(line, "let")) {
+        p = skip_ws(p + 3);
+        /* Handle "let rec" */
+        if (strncmp(p, "rec", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+            p = skip_ws(p + 3);
+        }
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* val NAME (SML) */
+    if (starts_with_keyword(line, "val")) {
+        p = skip_ws(p + 3);
+        /* Handle "val rec" (SML recursive) */
+        if (strncmp(p, "rec", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+            p = skip_ws(p + 3);
+        }
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* fun NAME (SML function) */
+    if (starts_with_keyword(line, "fun")) {
+        p = skip_ws(p + 3);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* type NAME or datatype NAME */
+    if (starts_with_keyword(line, "type")) {
+        p = skip_ws(p + 4);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+    if (starts_with_keyword(line, "datatype")) {
+        p = skip_ws(p + 8);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* module NAME (OCaml) */
+    if (starts_with_keyword(line, "module")) {
+        p = skip_ws(p + 6);
+        /* Handle "module type" */
+        if (strncmp(p, "type", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
+            p = skip_ws(p + 4);
+        }
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* structure NAME (SML) */
+    if (starts_with_keyword(line, "structure")) {
+        p = skip_ws(p + 9);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* signature NAME (SML) */
+    if (starts_with_keyword(line, "signature")) {
+        p = skip_ws(p + 9);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* functor NAME (SML) */
+    if (starts_with_keyword(line, "functor")) {
+        p = skip_ws(p + 7);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* exception NAME */
+    if (starts_with_keyword(line, "exception")) {
+        p = skip_ws(p + 9);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* external NAME (OCaml FFI) */
+    if (starts_with_keyword(line, "external")) {
+        p = skip_ws(p + 8);
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* class NAME (OCaml) */
+    if (starts_with_keyword(line, "class")) {
+        p = skip_ws(p + 5);
+        /* Skip "type" for "class type" */
+        if (strncmp(p, "type", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
+            p = skip_ws(p + 4);
+        }
+        /* Skip "virtual" for "class virtual" */
+        if (strncmp(p, "virtual", 7) == 0 && !is_ident_char((unsigned char)p[7])) {
+            p = skip_ws(p + 7);
+        }
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    /* method NAME (OCaml) */
+    if (starts_with_keyword(line, "method")) {
+        p = skip_ws(p + 6);
+        /* Skip "private" or "virtual" */
+        if (strncmp(p, "private", 7) == 0 && !is_ident_char((unsigned char)p[7])) {
+            p = skip_ws(p + 7);
+        }
+        if (strncmp(p, "virtual", 7) == 0 && !is_ident_char((unsigned char)p[7])) {
+            p = skip_ws(p + 7);
+        }
+        if (find_identifier(p, ident, ignore_case) == p) {
+            return BORE_MATCH_DEFINITION;
+        }
+    }
+
+    if (find_identifier(line, ident, ignore_case)) {
+        return BORE_MATCH_REFERENCE;
+    }
+
+    return BORE_MATCH_NONE;
+}
+
 bore_match_type_t bore_check_definition(const char *line, const char *identifier,
                                          bore_lang_t lang, bool ignore_case)
 {
@@ -700,6 +857,10 @@ bore_match_type_t bore_check_definition(const char *line, const char *identifier
 
     case BORE_LANG_SHELL:
         return check_shell_definition(line, identifier, ignore_case);
+
+    case BORE_LANG_OCAML:
+    case BORE_LANG_SML:
+        return check_ml_definition(line, identifier, ignore_case);
 
     case BORE_LANG_UNKNOWN:
     case BORE_LANG_PHP:
@@ -838,6 +999,9 @@ char *bore_extract_scope(char * const *lines, int line_count, int match_line,
                     "func", "function", "def", "fn", "pub fn",
                     "class", "struct", "interface", "impl", "trait",
                     "module", "namespace", "type", "enum",
+                    /* ML family */
+                    "let", "let rec", "fun", "val",
+                    "structure", "signature", "functor",
                     NULL
                 };
 
@@ -851,6 +1015,18 @@ char *bore_extract_scope(char * const *lines, int line_count, int match_line,
                             p = skip_ws(p + 3);
                             if (strncmp(p, "fn", 2) == 0 && !is_ident_char((unsigned char)p[2])) {
                                 p = skip_ws(p + 2);
+                                goto found_keyword;
+                            }
+                        }
+                        continue;
+                    }
+
+                    /* Handle "let rec" specially (OCaml) */
+                    if (strcmp(keyword, "let rec") == 0) {
+                        if (strncmp(p, "let", 3) == 0 && !is_ident_char((unsigned char)p[3])) {
+                            const char *after_let = skip_ws(p + 3);
+                            if (strncmp(after_let, "rec", 3) == 0 && !is_ident_char((unsigned char)after_let[3])) {
+                                p = skip_ws(after_let + 3);
                                 goto found_keyword;
                             }
                         }
