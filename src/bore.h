@@ -48,7 +48,6 @@ typedef struct {
     /* Search options */
     bool exact_match;       /* -e: disable semantic expansion */
     bool recursive;         /* -r: recursive search */
-    bool force_index;       /* --index: force reindex (unused) */
     bool ignore_case;       /* -i: case insensitive */
     bool invert_match;      /* -v: invert match */
 

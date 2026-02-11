@@ -54,9 +54,6 @@ static void print_usage(void)
         "  -B NUM             Show NUM lines before match\n"
         "  -C NUM             Show NUM lines of context (before and after)\n"
         "\n"
-        "Indexing:\n"
-        "  --index            Force reindex of files\n"
-        "\n"
         "Other:\n"
         "  --help             Show this help\n"
         "  --version          Show version\n"
@@ -109,7 +106,6 @@ static struct option long_options[] = {
     {"no-filename",   no_argument,       0, 'h'},
     {"with-filename", no_argument,       0, 'H'},
     {"quiet",         no_argument,       0, 'q'},
-    {"index",         no_argument,       0, 'I'},
     {"def",           no_argument,       0, OPT_DEF},
     {"ref",           no_argument,       0, OPT_REF},
     {"scope",         no_argument,       0, OPT_SCOPE},
@@ -178,9 +174,6 @@ int main(int argc, char **argv)
         case 'C':
             opts.before_context = atoi(optarg);
             opts.after_context = atoi(optarg);
-            break;
-        case 'I':
-            opts.force_index = true;
             break;
         case OPT_DEF:
             opts.defs_only = true;
@@ -328,7 +321,19 @@ int main(int argc, char **argv)
         }
 
         if (opts.show_hierarchy && idx) {
-            bore_index_print_hierarchy(idx, stdout);
+            /* Check if any paths are files (not directories) - use as filters */
+            const char **filters = NULL;
+            int filter_count = 0;
+            for (int i = 0; i < path_count; i++) {
+                if (!bore_is_directory(paths[i])) {
+                    if (!filters) {
+                        filters = bore_malloc((size_t)path_count * sizeof(*filters));
+                    }
+                    filters[filter_count++] = paths[i];
+                }
+            }
+            bore_index_print_hierarchy_filtered(idx, stdout, filters, filter_count);
+            free(filters);
         }
 
         bore_index_free(idx);

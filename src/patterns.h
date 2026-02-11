@@ -26,7 +26,10 @@ typedef enum {
     BORE_LANG_LUA,
     BORE_LANG_SHELL,
     BORE_LANG_OCAML,     /* .ml, .mli */
-    BORE_LANG_SML,       /* .sml, .sig, .fun */
+    BORE_LANG_CSHARP,    /* .cs */
+    BORE_LANG_ELIXIR,    /* .ex, .exs */
+    BORE_LANG_HASKELL,   /* .hs, .lhs */
+    BORE_LANG_ZIG,       /* .zig */
     BORE_LANG_COUNT
 } bore_lang_t;
 

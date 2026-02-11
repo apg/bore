@@ -232,18 +232,27 @@ bore_query_t *bore_parse_query(const char *query, const bore_opts_t *opts)
     for (int i = 0; i < term_count; i++) {
         bore_expansion_t *exp = &q->expansions[i];
 
-        /* Split the term itself (handle camelCase etc.) */
-        char *split_words[BORE_MAX_TERMS];
-        int split_count = bore_split_identifier(terms[i], split_words, BORE_MAX_TERMS);
-
-        /* Add each split word as an original term */
-        for (int j = 0; j < split_count && exp->count < BORE_MAX_SYNONYMS; j++) {
-            char *word = split_words[j];
+        if (opts->exact_match) {
+            /* Exact match: don't split identifier, use as-is */
+            char *word = bore_strdup(terms[i]);
             if (opts->ignore_case) {
                 bore_str_tolower(word);
             }
-            exp->terms[exp->count++] = bore_strdup(word);
-            free(word);
+            exp->terms[exp->count++] = word;
+        } else {
+            /* Split the term itself (handle camelCase etc.) */
+            char *split_words[BORE_MAX_TERMS];
+            int split_count = bore_split_identifier(terms[i], split_words, BORE_MAX_TERMS);
+
+            /* Add each split word as an original term */
+            for (int j = 0; j < split_count && exp->count < BORE_MAX_SYNONYMS; j++) {
+                char *word = split_words[j];
+                if (opts->ignore_case) {
+                    bore_str_tolower(word);
+                }
+                exp->terms[exp->count++] = bore_strdup(word);
+                free(word);
+            }
         }
 
         exp->is_original = true;
@@ -383,43 +392,64 @@ static int line_matches(const char *line, bore_query_t *query,
         int best_match_pos = -1;
 
         for (int w = 0; w < token_count && !term_matched; w++) {
-            char *parts[BORE_MAX_TERMS];
-            int part_count = bore_split_identifier(tokens[w].text, parts, BORE_MAX_TERMS);
-
-            for (int pi = 0; pi < part_count && !term_matched; pi++) {
+            if (opts->exact_match) {
+                /* Exact match: compare against unsplit token */
                 for (int t = 0; t < exp->count; t++) {
                     bool match;
                     if (opts->ignore_case) {
-                        match = bore_str_eq_nocase(parts[pi], exp->terms[t]);
+                        match = bore_str_eq_nocase(tokens[w].text, exp->terms[t]);
                     } else {
-                        match = (strcmp(parts[pi], exp->terms[t]) == 0);
+                        match = (strcmp(tokens[w].text, exp->terms[t]) == 0);
                     }
 
                     if (match) {
                         term_matched = true;
                         best_match_pos = tokens[w].start_pos;
-
-                        /* Determine score based on which term matched */
-                        if (t == 0) {
-                            /* Original term - exact match */
-                            term_score = BORE_SCORE_EXACT;
-                            exact_for_this_term = true;
-                        } else if (t < 3) {
-                            /* First few synonyms (likely abbreviations) */
-                            term_score = BORE_SCORE_ABBREV;
-                        } else if (t < 6) {
-                            /* Close synonyms */
-                            term_score = BORE_SCORE_SYNONYM;
-                        } else {
-                            /* Distant synonyms */
-                            term_score = BORE_SCORE_DISTANT;
-                        }
+                        term_score = BORE_SCORE_EXACT;
+                        exact_for_this_term = true;
                         break;
                     }
                 }
-            }
+            } else {
+                /* Semantic match: split token and compare parts */
+                char *parts[BORE_MAX_TERMS];
+                int part_count = bore_split_identifier(tokens[w].text, parts, BORE_MAX_TERMS);
 
-            bore_free_words(parts, part_count);
+                for (int pi = 0; pi < part_count && !term_matched; pi++) {
+                    for (int t = 0; t < exp->count; t++) {
+                        bool match;
+                        if (opts->ignore_case) {
+                            match = bore_str_eq_nocase(parts[pi], exp->terms[t]);
+                        } else {
+                            match = (strcmp(parts[pi], exp->terms[t]) == 0);
+                        }
+
+                        if (match) {
+                            term_matched = true;
+                            best_match_pos = tokens[w].start_pos;
+
+                            /* Determine score based on which term matched */
+                            if (t == 0) {
+                                /* Original term - exact match */
+                                term_score = BORE_SCORE_EXACT;
+                                exact_for_this_term = true;
+                            } else if (t < 3) {
+                                /* First few synonyms (likely abbreviations) */
+                                term_score = BORE_SCORE_ABBREV;
+                            } else if (t < 6) {
+                                /* Close synonyms */
+                                term_score = BORE_SCORE_SYNONYM;
+                            } else {
+                                /* Distant synonyms */
+                                term_score = BORE_SCORE_DISTANT;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                bore_free_words(parts, part_count);
+            }
         }
 
         if (term_matched) {

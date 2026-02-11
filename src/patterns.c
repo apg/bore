@@ -75,10 +75,19 @@ static const struct {
     {".ml", BORE_LANG_OCAML},
     {".mli", BORE_LANG_OCAML},
 
-    /* Standard ML */
-    {".sml", BORE_LANG_SML},
-    {".sig", BORE_LANG_SML},
-    {".fun", BORE_LANG_SML},
+    /* C# */
+    {".cs", BORE_LANG_CSHARP},
+
+    /* Elixir */
+    {".ex", BORE_LANG_ELIXIR},
+    {".exs", BORE_LANG_ELIXIR},
+
+    /* Haskell */
+    {".hs", BORE_LANG_HASKELL},
+    {".lhs", BORE_LANG_HASKELL},
+
+    /* Zig */
+    {".zig", BORE_LANG_ZIG},
 
     {NULL, BORE_LANG_UNKNOWN}
 };
@@ -102,7 +111,10 @@ static const char *lang_names[] = {
     "lua",
     "shell",
     "ocaml",
-    "sml"
+    "c#",
+    "elixir",
+    "haskell",
+    "zig"
 };
 
 bore_lang_t bore_detect_language(const char *path)
@@ -859,13 +871,16 @@ bore_match_type_t bore_check_definition(const char *line, const char *identifier
         return check_shell_definition(line, identifier, ignore_case);
 
     case BORE_LANG_OCAML:
-    case BORE_LANG_SML:
         return check_ml_definition(line, identifier, ignore_case);
 
     case BORE_LANG_UNKNOWN:
     case BORE_LANG_PHP:
     case BORE_LANG_SWIFT:
     case BORE_LANG_LUA:
+    case BORE_LANG_CSHARP:
+    case BORE_LANG_ELIXIR:
+    case BORE_LANG_HASKELL:
+    case BORE_LANG_ZIG:
     case BORE_LANG_COUNT:
     default:
         /* Fallback: simple heuristics */

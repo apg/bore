@@ -158,6 +158,10 @@ bore_import_edge_t **bore_index_imported_by(bore_symbol_index_t *idx,
 /* Print module/class hierarchy */
 void bore_index_print_hierarchy(bore_symbol_index_t *idx, FILE *out);
 
+/* Print module/class hierarchy filtered to specific files */
+void bore_index_print_hierarchy_filtered(bore_symbol_index_t *idx, FILE *out,
+                                          const char **filters, int filter_count);
+
 /* Get symbol kind name */
 const char *bore_sym_kind_name(bore_sym_kind_t kind);
 

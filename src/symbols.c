@@ -1,13 +1,14 @@
 /*
  * symbols.c - Symbol table and call graph implementation
  *
- * Uses regex-based extraction (ctags-style) for symbol detection.
- * Falls back to heuristics when tree-sitter is unavailable.
+ * Uses tree-sitter AST-based extraction for accurate symbol detection.
+ * Falls back to heuristics when tree-sitter is unavailable for a language.
  */
 
 #include "bore.h"
 #include "symbols.h"
 #include "patterns.h"
+#include "ts_extract.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -565,10 +566,12 @@ static bore_symbol_t *extract_def_ml(const char *line, int line_num,
     return NULL;
 }
 
-/* Extract function calls from a line */
+/* Extract function calls from a line (heuristic for languages without tree-sitter) */
 static void extract_calls(const char *line, int line_num, const char *file_path,
-                          bore_symbol_t *current_func, bore_symbol_index_t *idx)
+                          bore_symbol_t *current_func, bore_symbol_index_t *idx,
+                          bore_lang_t lang)
 {
+    (void)lang;  /* unused - kept for API compatibility */
     if (!current_func) return;
 
     const char *p = line;
@@ -757,7 +760,6 @@ static void extract_imports(const char *line, int line_num, const char *file_pat
         break;
 
     case BORE_LANG_OCAML:
-    case BORE_LANG_SML:
         /* open Module or include Module */
         if (strncmp(p, "open", 4) == 0 && !is_ident_char((unsigned char)p[4])) {
             p = skip_ws(p + 4);
@@ -787,13 +789,18 @@ static void extract_imports(const char *line, int line_num, const char *file_pat
     case BORE_LANG_SCALA:
     case BORE_LANG_LUA:
     case BORE_LANG_SHELL:
+    case BORE_LANG_CSHARP:
+    case BORE_LANG_ELIXIR:
+    case BORE_LANG_HASKELL:
+    case BORE_LANG_ZIG:
     case BORE_LANG_COUNT:
     default:
         break;
     }
 }
 
-int bore_extract_symbols(const char *path, bore_symbol_index_t *idx)
+/* Heuristic-based extraction (fallback) */
+static int bore_extract_symbols_heuristic(const char *path, bore_symbol_index_t *idx)
 {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
@@ -855,7 +862,6 @@ int bore_extract_symbols(const char *path, bore_symbol_index_t *idx)
             break;
 
         case BORE_LANG_OCAML:
-        case BORE_LANG_SML:
             sym = extract_def_ml(linebuf, line_num, path);
             break;
 
@@ -868,6 +874,10 @@ int bore_extract_symbols(const char *path, bore_symbol_index_t *idx)
         case BORE_LANG_SCALA:
         case BORE_LANG_LUA:
         case BORE_LANG_SHELL:
+        case BORE_LANG_CSHARP:
+        case BORE_LANG_ELIXIR:
+        case BORE_LANG_HASKELL:
+        case BORE_LANG_ZIG:
         case BORE_LANG_COUNT:
         default:
             /* Try generic patterns */
@@ -883,11 +893,22 @@ int bore_extract_symbols(const char *path, bore_symbol_index_t *idx)
         }
 
         /* Extract function calls */
-        extract_calls(linebuf, line_num, path, current_func, idx);
+        extract_calls(linebuf, line_num, path, current_func, idx, lang);
     }
 
     fclose(f);
     return 0;
+}
+
+int bore_extract_symbols(const char *path, bore_symbol_index_t *idx)
+{
+    /* Try tree-sitter extraction first */
+    if (bore_ts_extract_symbols(path, idx) == 0) {
+        return 0;
+    }
+
+    /* Fall back to heuristic extraction */
+    return bore_extract_symbols_heuristic(path, idx);
 }
 
 /* Check if file has searchable extension */
@@ -897,7 +918,12 @@ static bool is_searchable_file(const char *path)
         ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp",
         ".go", ".py", ".js", ".jsx", ".ts", ".tsx",
         ".rs", ".java", ".rb", ".php", ".swift",
-        ".ml", ".mli", ".sml", ".sig", ".fun",
+        ".kt", ".kts", ".scala", ".lua", ".sh", ".bash",
+        ".ml", ".mli",
+        ".cs",                /* C# */
+        ".ex", ".exs",        /* Elixir */
+        ".hs", ".lhs",        /* Haskell */
+        ".zig",               /* Zig */
         NULL
     };
 
@@ -954,11 +980,20 @@ int bore_index_build(bore_symbol_index_t *idx, const char *path, bool force)
 {
     (void)force;  /* TODO: implement incremental updates */
 
+    /* Initialize tree-sitter extraction */
+    bore_ts_init();
+
+    int result;
     if (bore_is_directory(path)) {
-        return index_directory(idx, path);
+        result = index_directory(idx, path);
     } else {
-        return bore_extract_symbols(path, idx);
+        result = bore_extract_symbols(path, idx);
     }
+
+    /* Cleanup tree-sitter */
+    bore_ts_cleanup();
+
+    return result;
 }
 
 /* Save index to disk */
@@ -1012,17 +1047,78 @@ int bore_index_save(bore_symbol_index_t *idx, const char *base_path)
     return 0;
 }
 
+/* Find .bore directory by walking up from path, also checking cwd */
+static char *find_bore_dir(const char *start_path)
+{
+    char *path = bore_strdup(start_path);
+
+    /* If it's a file, start from its directory */
+    if (!bore_is_directory(path)) {
+        char *last_slash = strrchr(path, '/');
+        if (last_slash) {
+            *last_slash = '\0';
+        } else {
+            free(path);
+            path = bore_strdup(".");
+        }
+    }
+
+    /* Walk up looking for .bore directory */
+    while (path[0]) {
+        char *bore_dir = bore_join_path(path, ".bore");
+        char *idx_path = bore_join_path(bore_dir, "symbols.idx");
+        bool found = bore_file_exists(idx_path);
+        free(idx_path);
+
+        if (found) {
+            free(path);
+            return bore_dir;
+        }
+        free(bore_dir);
+
+        /* Move up one directory */
+        char *last_slash = strrchr(path, '/');
+        if (last_slash && last_slash != path) {
+            *last_slash = '\0';
+        } else {
+            break;
+        }
+    }
+
+    free(path);
+
+    /* Fallback: check current working directory */
+    if (bore_file_exists(".bore/symbols.idx")) {
+        return bore_strdup(".bore");
+    }
+
+    return NULL;
+}
+
 /* Load index from disk */
 bore_symbol_index_t *bore_index_load(const char *base_path)
 {
+    /* Try direct path first */
     char *bore_dir = bore_join_path(base_path, ".bore");
     char *idx_path = bore_join_path(bore_dir, "symbols.idx");
 
     FILE *f = fopen(idx_path, "r");
     if (!f) {
+        /* Try walking up to find .bore directory */
         free(bore_dir);
         free(idx_path);
-        return NULL;
+
+        bore_dir = find_bore_dir(base_path);
+        if (!bore_dir) {
+            return NULL;
+        }
+        idx_path = bore_join_path(bore_dir, "symbols.idx");
+        f = fopen(idx_path, "r");
+        if (!f) {
+            free(bore_dir);
+            free(idx_path);
+            return NULL;
+        }
     }
 
     bore_symbol_index_t *idx = bore_index_new();
@@ -1231,26 +1327,145 @@ bore_import_edge_t **bore_index_imported_by(bore_symbol_index_t *idx,
     return results;
 }
 
-void bore_index_print_hierarchy(bore_symbol_index_t *idx, FILE *out)
+/* Helper: check if symbol is a container type (can have children) */
+static bool is_container_kind(bore_sym_kind_t kind)
+{
+    return kind == BORE_SYM_CLASS || kind == BORE_SYM_STRUCT ||
+           kind == BORE_SYM_INTERFACE || kind == BORE_SYM_MODULE;
+}
+
+/* Helper: compare symbols for sorting (by file, then line) */
+static int sym_compare(const void *a, const void *b)
+{
+    const bore_symbol_t * const *pa = a;
+    const bore_symbol_t * const *pb = b;
+    const bore_symbol_t *sa = *pa;
+    const bore_symbol_t *sb = *pb;
+
+    /* First by file path */
+    int cmp = strcmp(sa->file_path, sb->file_path);
+    if (cmp != 0) return cmp;
+
+    /* Then by line number */
+    return sa->def_line - sb->def_line;
+}
+
+/* Helper: check if file matches any of the filter paths */
+static bool file_matches_filter(const char *file_path, const char **filters, int filter_count)
+{
+    if (!filters || filter_count == 0) return true;  /* No filter = match all */
+
+    for (int i = 0; i < filter_count; i++) {
+        /* Match if file path ends with the filter or equals it */
+        const char *filter = filters[i];
+        size_t flen = strlen(filter);
+        size_t plen = strlen(file_path);
+
+        if (plen >= flen) {
+            /* Check if file_path ends with filter */
+            if (strcmp(file_path + plen - flen, filter) == 0) {
+                return true;
+            }
+        }
+        /* Also check if filter is contained in path */
+        if (strstr(file_path, filter) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void bore_index_print_hierarchy_filtered(bore_symbol_index_t *idx, FILE *out,
+                                          const char **filters, int filter_count)
 {
     if (!idx || !out) return;
 
-    /* Group symbols by file */
-    fprintf(out, "Symbol Hierarchy:\n");
-    fprintf(out, "================\n\n");
+    /* Collect all symbols with definitions into an array */
+    int cap = 256;
+    int count = 0;
+    bore_symbol_t **syms = bore_malloc((size_t)cap * sizeof(*syms));
 
-    /* Simple approach: print all top-level symbols */
     for (int i = 0; i < idx->symbol_cap; i++) {
         for (bore_symbol_t *sym = idx->symbols[i]; sym; sym = sym->next) {
-            if (sym->def_line > 0) {  /* Has a real definition */
-                fprintf(out, "  %s %s (%s:%d)\n",
-                        bore_sym_kind_name(sym->kind),
-                        sym->name,
-                        sym->file_path,
-                        sym->def_line);
+            if (sym->def_line > 0 && sym->file_path && sym->file_path[0]) {
+                /* Apply filter */
+                if (!file_matches_filter(sym->file_path, filters, filter_count)) {
+                    continue;
+                }
+                if (count >= cap) {
+                    cap *= 2;
+                    syms = bore_realloc(syms, (size_t)cap * sizeof(*syms));
+                }
+                syms[count++] = sym;
             }
         }
     }
+
+    if (count == 0) {
+        fprintf(out, "No symbols found.\n");
+        free(syms);
+        return;
+    }
+
+    /* Sort by file path, then line number */
+    qsort(syms, (size_t)count, sizeof(*syms), sym_compare);
+
+    /* Print grouped by file */
+    const char *current_file = NULL;
+    bore_symbol_t *current_container = NULL;
+
+    for (int i = 0; i < count; i++) {
+        bore_symbol_t *sym = syms[i];
+
+        /* New file? */
+        if (!current_file || strcmp(sym->file_path, current_file) != 0) {
+            current_file = sym->file_path;
+            current_container = NULL;
+            fprintf(out, "\n%s\n", current_file);
+        }
+
+        /* Check if this is a container (class, struct, etc.) */
+        if (is_container_kind(sym->kind)) {
+            current_container = sym;
+            fprintf(out, "  %s %s:%d\n",
+                    sym->name,
+                    bore_sym_kind_name(sym->kind),
+                    sym->def_line);
+        }
+        /* Check if this is a method/function that belongs to a container */
+        else if (sym->kind == BORE_SYM_METHOD ||
+                 sym->kind == BORE_SYM_FUNCTION) {
+            /* Heuristic: if we have a current container and this symbol
+             * appears after it in the same file, it might belong to it.
+             * For methods, indent under the container. */
+            if (current_container && sym->kind == BORE_SYM_METHOD) {
+                fprintf(out, "    %s():%d\n",
+                        sym->name,
+                        sym->def_line);
+            } else {
+                /* Standalone function */
+                current_container = NULL;
+                fprintf(out, "  %s():%d\n",
+                        sym->name,
+                        sym->def_line);
+            }
+        }
+        /* Other symbol types */
+        else {
+            fprintf(out, "  %s %s:%d\n",
+                    sym->name,
+                    bore_sym_kind_name(sym->kind),
+                    sym->def_line);
+        }
+    }
+
+    fprintf(out, "\n");
+    free(syms);
+}
+
+void bore_index_print_hierarchy(bore_symbol_index_t *idx, FILE *out)
+{
+    bore_index_print_hierarchy_filtered(idx, out, NULL, 0);
 }
 
 const char *bore_sym_kind_name(bore_sym_kind_t kind)
