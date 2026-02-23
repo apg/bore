@@ -20,6 +20,9 @@ bore does this automatically. It knows common programming synonyms and abbreviat
 - **Semantic search** - Expands query terms to synonyms and abbreviations
 - **Code-aware** - Find only definitions (`--def`) or only usages (`--ref`)
 - **Call graph** - See who calls a function and what it calls
+- **Import tracking** - See what imports a module (`--imported-by`)
+- **Tree-sitter powered** - Accurate symbol extraction using tree-sitter grammars
+- **Data flow** - Trace where values come from and where they go
 - **Zero dependencies** - Single binary, no runtime needed
 - **Fast** - Searches directly, no indexing required for basic use
 - **Grep-compatible** - Familiar flags (`-i`, `-c`, `-l`, `-A`, `-B`, `-C`)
@@ -27,7 +30,7 @@ bore does this automatically. It knows common programming synonyms and abbreviat
 ## Installation
 
 ```bash
-git clone https://github.com/yourname/bore
+git clone https://github.com/apg/bore
 cd bore
 make
 sudo make install   # installs to /usr/local/bin
@@ -97,6 +100,9 @@ Then query relationships:
 ```bash
 bore --callers=processPayment src/    # What calls processPayment?
 bore --calls=processPayment src/      # What does processPayment call?
+bore --imports src/                   # Show import dependencies per file
+bore --imported-by=json src/          # What files import json?
+bore --hierarchy src/                 # Show module/class structure
 ```
 
 ### Context lines
@@ -141,7 +147,9 @@ Common stopwords (the, a, is, to, etc.) are not expanded.
 
 ## Supported languages
 
-Definition/reference detection (`--def`, `--ref`) works for:
+Symbol extraction (call graphs, imports, hierarchy) uses [tree-sitter](https://tree-sitter.github.io/) grammars for accurate parsing. Definition/reference detection (`--def`, `--ref`) uses heuristic pattern matching.
+
+Both are supported for:
 
 - C / C++
 - Go
@@ -150,7 +158,15 @@ Definition/reference detection (`--def`, `--ref`) works for:
 - Rust
 - Java / Kotlin / Scala
 - Ruby
+- Swift
+- OCaml
+- PHP
+- Lua
 - Shell scripts
+- C#
+- Elixir
+- Haskell
+- Zig
 
 Basic search works on any text file.
 
@@ -184,7 +200,7 @@ Symbol graph:
   --build            Build symbol index
   --callers=FUNC     Who calls this function?
   --calls=FUNC       What does this function call?
-  --imports          Show import dependencies
+  --imports          Show import dependencies per file
   --imported-by=MOD  Who imports this module?
   --hierarchy        Show module structure
 
@@ -218,7 +234,8 @@ Requires only a C99 compiler:
 ```bash
 make              # Release build
 make DEBUG=1      # Debug build
-make test         # Run tests
+make test         # Run unit tests
+make test-all     # Run unit, integration, and end-to-end tests
 make clean        # Clean build artifacts
 ```
 

@@ -320,6 +320,25 @@ int main(int argc, char **argv)
             }
         }
 
+        if (opts.show_imports && idx) {
+            if (idx->import_edge_count == 0) {
+                printf("No imports found\n");
+                result = BORE_EXIT_NO_MATCH;
+            } else {
+                /* Print imports grouped by file */
+                const char *cur_file = NULL;
+                for (bore_import_edge_t *e = idx->import_edges; e; e = e->next) {
+                    if (!cur_file || strcmp(cur_file, e->importer_path) != 0) {
+                        if (cur_file) printf("\n");
+                        printf("%s\n", e->importer_path);
+                        cur_file = e->importer_path;
+                    }
+                    printf("  %d: %s\n", e->line, e->imported_name);
+                }
+                printf("\n");
+            }
+        }
+
         if (opts.show_hierarchy && idx) {
             /* Check if any paths are files (not directories) - use as filters */
             const char **filters = NULL;

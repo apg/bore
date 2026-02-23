@@ -102,7 +102,7 @@ GRAMMAR_OBJS = $(GRAMMAR_SRCS:.c=.o)
 # All objects
 ALL_OBJS = $(OBJS) $(TS_CORE_OBJ) $(GRAMMAR_OBJS)
 
-# Test files
+# Test files (unit tests)
 TESTDIR = test
 TEST_SRCS = $(TESTDIR)/test_bore.c \
             $(SRCDIR)/split.c \
@@ -112,12 +112,29 @@ TEST_SRCS = $(TESTDIR)/test_bore.c \
 TEST_OBJS = $(TEST_SRCS:.c=.o)
 TEST_TARGET = test_bore
 
+# Integration test files (needs all source except main.c)
+ITESTDIR = tests
+ITEST_SRC = $(ITESTDIR)/test_integration.c
+ITEST_LIB_SRCS = $(SRCDIR)/search.c \
+                 $(SRCDIR)/tfidf.c \
+                 $(SRCDIR)/wordnet.c \
+                 $(SRCDIR)/addendum.c \
+                 $(SRCDIR)/split.c \
+                 $(SRCDIR)/patterns.c \
+                 $(SRCDIR)/symbols.c \
+                 $(SRCDIR)/ts_extract.c \
+                 $(SRCDIR)/dataflow.c \
+                 $(SRCDIR)/output.c \
+                 $(SRCDIR)/util.c
+ITEST_OBJS = $(ITESTDIR)/test_integration.o $(ITEST_LIB_SRCS:.c=.o) $(TS_CORE_OBJ) $(GRAMMAR_OBJS)
+ITEST_TARGET = test_integration
+
 # Installation
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
 MANDIR = $(PREFIX)/share/man/man1
 
-.PHONY: all clean install uninstall test lint
+.PHONY: all clean install uninstall test test-integration test-e2e test-all lint
 
 all: $(TARGET)
 
@@ -146,6 +163,23 @@ $(TEST_TARGET): $(TEST_OBJS)
 $(TESTDIR)/test_bore.o: $(TESTDIR)/test_bore.c $(SRCDIR)/bore.h
 	$(CC) $(CFLAGS) -I$(SRCDIR) -c -o $@ $<
 
+# Integration tests
+test-integration: $(ITEST_TARGET)
+	./$(ITEST_TARGET)
+
+$(ITEST_TARGET): $(ITEST_OBJS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(ITESTDIR)/test_integration.o: $(ITESTDIR)/test_integration.c $(SRCDIR)/bore.h $(SRCDIR)/patterns.h $(SRCDIR)/symbols.h $(SRCDIR)/dataflow.h
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(SRCDIR) -c -o $@ $<
+
+# E2E tests (requires bore binary)
+test-e2e: $(TARGET)
+	./$(ITESTDIR)/run_tests.sh ./$(TARGET)
+
+# All tests
+test-all: test test-integration test-e2e
+
 # Install
 install: $(TARGET)
 	install -d $(DESTDIR)$(BINDIR)
@@ -159,9 +193,11 @@ clean:
 	rm -f $(OBJS) $(TARGET)
 	rm -f $(TS_CORE_OBJ) $(GRAMMAR_OBJS)
 	rm -f $(TEST_OBJS) $(TEST_TARGET)
-	rm -f $(SRCDIR)/*.o $(TESTDIR)/*.o
+	rm -f $(ITEST_OBJS) $(ITEST_TARGET)
+	rm -f $(SRCDIR)/*.o $(TESTDIR)/*.o $(ITESTDIR)/*.o
 	rm -f $(GRAMMAR_DIR)/*/*.o
 	rm -f vendor/tree-sitter/src/*.o
+	rm -rf tests/fixtures/.bore
 
 # Static analysis
 lint:
