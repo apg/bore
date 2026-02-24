@@ -13,13 +13,6 @@ CFLAGS ?= -O2 -std=c99 -pedantic \
           -Wconversion -Wsign-conversion -Wno-unused-parameter \
           -D_POSIX_C_SOURCE=200809L
 
-# Tree-sitter flags (relaxed for generated code)
-# Use C11 for static_assert support in some scanners
-TS_CFLAGS = -O2 -std=c11 -w -D_POSIX_C_SOURCE=200809L
-
-# Include paths
-INCLUDES = -Ivendor/tree-sitter/include
-
 LDFLAGS ?=
 
 # Debug build
@@ -32,27 +25,21 @@ CFLAGS = -g -O0 -std=c99 -pedantic \
          -Wwrite-strings -Wformat=2 -Wswitch-default -Wswitch-enum \
          -Wconversion -Wsign-conversion -Wno-unused-parameter \
          -D_POSIX_C_SOURCE=200809L -DDEBUG
+endif
+
+# Tree-sitter support (enabled by default, disable with NO_TREESITTER=1)
+ifndef NO_TREESITTER
+CFLAGS += -DUSE_TREESITTER
+
+# Tree-sitter flags (relaxed for generated code)
+# Use C11 for static_assert support in some scanners
+TS_CFLAGS = -O2 -std=c11 -w -D_POSIX_C_SOURCE=200809L
+ifdef DEBUG
 TS_CFLAGS = -g -O0 -std=c11 -w -D_POSIX_C_SOURCE=200809L
 endif
 
-# Source files
-SRCDIR = src
-SRCS = $(SRCDIR)/main.c \
-       $(SRCDIR)/search.c \
-       $(SRCDIR)/tfidf.c \
-       $(SRCDIR)/wordnet.c \
-       $(SRCDIR)/addendum.c \
-       $(SRCDIR)/split.c \
-       $(SRCDIR)/patterns.c \
-       $(SRCDIR)/symbols.c \
-       $(SRCDIR)/ts_extract.c \
-       $(SRCDIR)/dataflow.c \
-       $(SRCDIR)/output.c \
-       $(SRCDIR)/util.c
-
-OBJS = $(SRCS:.c=.o)
-LIBS =
-TARGET = bore
+# Include paths
+INCLUDES = -Ivendor/tree-sitter/include
 
 # Tree-sitter core library
 TS_CORE_SRC = vendor/tree-sitter/src/lib.c
@@ -98,9 +85,33 @@ GRAMMAR_SRCS = $(GRAMMAR_DIR)/c/parser.c \
                $(GRAMMAR_DIR)/zig/parser.c
 
 GRAMMAR_OBJS = $(GRAMMAR_SRCS:.c=.o)
+endif # NO_TREESITTER
+
+# Source files
+SRCDIR = src
+SRCS = $(SRCDIR)/main.c \
+       $(SRCDIR)/search.c \
+       $(SRCDIR)/tfidf.c \
+       $(SRCDIR)/wordnet.c \
+       $(SRCDIR)/addendum.c \
+       $(SRCDIR)/split.c \
+       $(SRCDIR)/patterns.c \
+       $(SRCDIR)/symbols.c \
+       $(SRCDIR)/ts_extract.c \
+       $(SRCDIR)/dataflow.c \
+       $(SRCDIR)/output.c \
+       $(SRCDIR)/util.c
+
+OBJS = $(SRCS:.c=.o)
+LIBS =
+TARGET = bore
 
 # All objects
+ifndef NO_TREESITTER
 ALL_OBJS = $(OBJS) $(TS_CORE_OBJ) $(GRAMMAR_OBJS)
+else
+ALL_OBJS = $(OBJS)
+endif
 
 # Test files (unit tests)
 TESTDIR = test
@@ -126,7 +137,11 @@ ITEST_LIB_SRCS = $(SRCDIR)/search.c \
                  $(SRCDIR)/dataflow.c \
                  $(SRCDIR)/output.c \
                  $(SRCDIR)/util.c
+ifndef NO_TREESITTER
 ITEST_OBJS = $(ITESTDIR)/test_integration.o $(ITEST_LIB_SRCS:.c=.o) $(TS_CORE_OBJ) $(GRAMMAR_OBJS)
+else
+ITEST_OBJS = $(ITESTDIR)/test_integration.o $(ITEST_LIB_SRCS:.c=.o)
+endif
 ITEST_TARGET = test_integration
 
 # Installation
@@ -145,6 +160,7 @@ $(TARGET): $(ALL_OBJS)
 $(SRCDIR)/%.o: $(SRCDIR)/%.c $(SRCDIR)/bore.h
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ $<
 
+ifndef NO_TREESITTER
 # Tree-sitter core (relaxed compilation)
 $(TS_CORE_OBJ): $(TS_CORE_SRC)
 	$(CC) $(TS_CFLAGS) $(INCLUDES) -Ivendor/tree-sitter/src -c -o $@ $<
@@ -152,6 +168,7 @@ $(TS_CORE_OBJ): $(TS_CORE_SRC)
 # Grammar parsers (relaxed compilation)
 $(GRAMMAR_DIR)/%.o: $(GRAMMAR_DIR)/%.c
 	$(CC) $(TS_CFLAGS) $(INCLUDES) -I$(GRAMMAR_DIR) -c -o $@ $<
+endif # NO_TREESITTER
 
 # Tests
 test: $(TEST_TARGET)

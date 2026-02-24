@@ -6,10 +6,15 @@
  * - Class/struct definitions
  * - Function calls and method invocations
  * - Import statements
+ *
+ * When compiled without USE_TREESITTER, provides stubs that return failure
+ * so callers fall back to heuristic extraction.
  */
 
 #include "ts_extract.h"
 #include "bore.h"
+
+#ifdef USE_TREESITTER
 
 /* Disable typedef redefinition warning for tree-sitter header (C11 feature) */
 #if defined(__clang__) || defined(__GNUC__)
@@ -1160,3 +1165,16 @@ int bore_ts_extract_symbols(const char *path, bore_symbol_index_t *idx)
 
     return 0;
 }
+
+#else /* !USE_TREESITTER */
+
+int bore_ts_init(void) { return 0; }
+void bore_ts_cleanup(void) {}
+bool bore_ts_supported(bore_lang_t lang) { (void)lang; return false; }
+int bore_ts_extract_symbols(const char *path, bore_symbol_index_t *idx)
+{
+    (void)path; (void)idx;
+    return -1;
+}
+
+#endif /* USE_TREESITTER */

@@ -232,12 +232,15 @@ Output:
 Requires only a C99 compiler:
 
 ```bash
-make              # Release build
-make DEBUG=1      # Debug build
-make test         # Run unit tests
-make test-all     # Run unit, integration, and end-to-end tests
-make clean        # Clean build artifacts
+make                    # Release build (tree-sitter enabled)
+make DEBUG=1            # Debug build
+make NO_TREESITTER=1    # Build without tree-sitter (pure C99)
+make test               # Run unit tests
+make test-all           # Run unit, integration, and end-to-end tests
+make clean              # Clean build artifacts
 ```
+
+Tree-sitter is enabled by default and provides accurate AST-based symbol extraction for call graphs, imports, and hierarchy. With `NO_TREESITTER=1`, these features fall back to heuristic extraction. All other features (search, def/ref, semantic expansion) work identically.
 
 ## License
 
